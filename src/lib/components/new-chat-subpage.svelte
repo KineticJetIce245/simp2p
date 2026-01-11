@@ -13,10 +13,19 @@
   import { onDestroy } from "svelte";
   import { browser } from "$app/environment";
 
+  export let ready = () => {};
+
   let gen_sdp_state = "gen-sdp-enabled";
   let drop_sdp_state = "drop-sdp-enabled";
   let conversation_id = null;
   let isValidConversation = false;
+
+  function resetStates() {
+    gen_sdp_state = "gen-sdp-enabled";
+    drop_sdp_state = "drop-sdp-enabled";
+    conversation_id = null;
+    isValidConversation = false;
+  }
 
   async function genSDPOnClick() {
     switch (gen_sdp_state) {
@@ -35,9 +44,10 @@
           setDragComp(result.estac_path, gen_sdp_state);
         } catch (error) {
           window.logger.logMessage(
-            `[New Chat Subpage]: Error during SDP generation: ${error}`,
+            `[New Chat Subpage]: Error during SDP generation: (${error.message}).`,
           );
-          gen_sdp_state = "gen-sdp-enabled"; // re-enable generation
+          alert(`Failed to generate the Estac file, reason: ${error.message}`);
+          resetStates();
           return;
         }
         break;
@@ -89,9 +99,10 @@
       setDragComp(result.estac_path, gen_sdp_state);
     } catch (error) {
       window.logger.logMessage(
-        `[New Chat Subpage]: Error during SDP generation on drop: ${error}`,
+        `[New Chat Subpage]: Error during SDP generation on drop: ${error.message}`,
       );
-      gen_sdp_state = "gen-sdp-enabled"; // re-enable generation
+      alert(`Failed to generate the Estac file, reason: ${error.message}`);
+      resetStates();
       return;
     }
   }
@@ -104,9 +115,28 @@
       window.logger.logMessage(
         "[New Chat Subpage]: Valid conversation info received.",
       );
-      isValidConversation = true;
-      await window.rtchost.loadSdpAndIces(conversation_info);
+      try {
+        await window.rtchost.loadSdpAndIces(conversation_info);
+      } catch (error) {
+        window.logger.logMessage(
+          `[New Chat Subpage]: Error loading SDP and ICEs: ${error.message}`,
+        );
+        alert(`Failed to load the Estac file, reason: ${error.message}`);
+        resetStates();
+        return;
+      }
       // At here, the connection should be established
+      try {
+        await window.rtchost.newConnection(conversation_id, "chat");
+      } catch (error) {
+        window.logger.logMessage(
+          `[New Chat Subpage]: Error establishing new connection: ${error.message}`,
+        );
+        alert(`Failed to establish the connection, reason: ${error.message}`);
+        resetStates();
+        return;
+      }
+      isValidConversation = true;
     } else {
       window.logger.logMessage(
         "[New Chat Subpage]: Invalid conversation info received.",
@@ -191,7 +221,7 @@
         }
       } catch (error) {
         window.logger.logMessage(
-          `[New Chat Subpage]: Error during SDP drop: (${error})`,
+          `[New Chat Subpage]: Error during SDP drop: (${error.message})`,
         );
         drop_sdp_state = "drop-sdp-illegal-drop";
         await tick();

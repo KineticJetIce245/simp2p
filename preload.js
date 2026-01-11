@@ -17,19 +17,49 @@ contextBridge.exposeInMainWorld("logger", {
 
 contextBridge.exposeInMainWorld("rtchost", {
   onBstrapConvRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-bstrap-conv-request", async (event, reply) =>
-      ipcRenderer.send(reply, await callback())),
+    ipcRenderer.on("rtchost-on-bstrap-conv-request", async (event, reply) => {
+      try {
+        const result = await callback();
+        ipcRenderer.send(reply, { success: true, data: result });
+      } catch (error) {
+        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
+      }
+    }),
   onBstrapConvAnswerRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-bstrap-conv-answer-request", async (event, reply, conv_info) =>
-      ipcRenderer.send(reply, await callback(conv_info))),
+    ipcRenderer.on("rtchost-on-bstrap-conv-answer-request", async (event, reply, conv_info) => {
+      try {
+        const result = await callback(conv_info);
+        ipcRenderer.send(reply, { success: true, data: result });
+      } catch (error) {
+        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
+      }
+    }),
   onLoadSdpAndIcesRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-load-estac-request", async (event, reply, conn_info) =>
-      ipcRenderer.send(reply, await callback(conn_info))),
+    ipcRenderer.on("rtchost-on-load-estac-request", async (event, reply, conv_info) => {
+      try {
+        const result = await callback(conv_info);
+        ipcRenderer.send(reply, { success: true, data: result });
+      } catch (error) {
+        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
+      }
+    }),
+  onNewConnRequest: (callback) =>
+    ipcRenderer.on("rtchost-on-new-conn-request", async (event, reply, conv_id, channel_type) => {
+      try {
+        const result = await callback(conv_id, channel_type);
+        ipcRenderer.send(reply, { success: true, data: result });
+      } catch (error) {
+        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
+      }
+    }
+    ),
   bstrapConv: () => ipcRenderer.invoke("rtchost-bstrap-conv"),
   bstrapConvAnswer: (conv_info) =>
     ipcRenderer.invoke("rtchost-bstrap-conv-answer", conv_info),
   loadSdpAndIces: (conn_info) =>
     ipcRenderer.invoke("rtchost-load-estac", conn_info),
+  newConnection: (conv_id, channel_type) =>
+    ipcRenderer.invoke("rtchost-new-connection", conv_id, channel_type),
 });
 
 contextBridge.exposeInMainWorld("estac", {
@@ -37,4 +67,6 @@ contextBridge.exposeInMainWorld("estac", {
   dragStart: (file_path) => ipcRenderer.send("estac-drag-start", file_path),
   dropUrl: (file_url) => ipcRenderer.invoke("estac-drop-url", file_url),
   dropBuffer: (file_buffer) => ipcRenderer.invoke("estac-drop-buffer", file_buffer),
+  encode: (data) => { return ipcRenderer.invoke("estac-encode", data) },
+  decode: (data) => { return ipcRenderer.invoke("estac-decode", data) },
 });
