@@ -994,6 +994,10 @@ async function bstrapConv(reuse_conv_id) {
  * @throws Will throw an error if answer generation fails.
  */
 async function answerBstrapConv(estac) {
+  if (!estac || estac.isoffer !== true) {
+    window.logger.warnMessage("[RTC Host]: Rejected a non-offer ESTAC file for answering.");
+    throw new Error("ESTAC file is not an offer.");
+  }
   let conv_id = estac.conv_id;
   window.logger.logMessage(`[RTC Host]: Answering bootstrap connection for ID ${conv_id}...`);
   try {
@@ -1166,6 +1170,9 @@ async function genOfferSdpAndIce(conv_id, conn_name, channels) {
   * Generate SDP answer and ICE candidates for RTC Peer Connection.
   */
 async function genAnswerSdpAndIce(offer) {
+  if (!offer || offer.isoffer !== true) {
+    throw new Error("Cannot answer a non-offer ESTAC.");
+  }
   window.logger.logMessage("[RTC Host]: Starting SDP Answer generation...");
   let newConns = [];
   for (const conn_name in offer.connections) {
@@ -1290,6 +1297,9 @@ async function gatherIces(timeout, rtcpc, candidates) {
   * Responsible for setting up the chat channel upon successful connection.
   */
 async function loadSdpAndIces(conv_info) {
+  if (!conv_info || conv_info.isoffer !== false) {
+    throw new Error("ESTAC file is not an answer.");
+  }
   window.logger.logMessage(`[RTC Host]: Loading remote SDP and ICE candidates for connection ID ${conv_info.conv_id}...`);
   if (!conv_table[conv_info.conv_id]) {
     throw new Error(`Conversation ${conv_info.conv_id} not found.`);

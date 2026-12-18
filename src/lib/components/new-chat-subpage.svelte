@@ -35,6 +35,7 @@
   let phase = Phase.IDLE;
   let dropInvalidFallback = Phase.IDLE;
   let dropRecoveryTimer = null;
+  let dropErrorText = "";
   let isDragOver = false;
   let title = typeof initialTitle === "string" ? initialTitle : "";
   let conversation_id = null;
@@ -94,7 +95,7 @@
       : phase === Phase.READING_DROP
         ? "Receiving Estac file..."
         : phase === Phase.DROP_INVALID
-          ? "Wrong or corrupted file dropped."
+          ? dropErrorText || "Wrong or corrupted file dropped."
           : phase === Phase.GENERATING_OFFER
             ? "Waiting for Estac file generation..."
             : "Estac file received successfully.";
@@ -105,6 +106,7 @@
     }
     clearTimeout(dropRecoveryTimer);
     dropRecoveryTimer = null;
+    dropErrorText = "";
     clearTimeout(awaitingChatTimer);
     awaitingChatTimer = null;
     phase = Phase.IDLE;
@@ -170,17 +172,19 @@
     }, HANDSHAKE_READY_TIMEOUT_MS);
   }
 
-  function markDropInvalid(fallbackPhase) {
+  function markDropInvalid(fallbackPhase, message = "") {
     clearTimeout(dropRecoveryTimer);
     dropInvalidFallback = fallbackPhase;
+    dropErrorText = message;
     isDragOver = false;
     phase = Phase.DROP_INVALID;
     dropRecoveryTimer = setTimeout(() => {
       dropRecoveryTimer = null;
+      dropErrorText = "";
       if (phase === Phase.DROP_INVALID) {
         phase = dropInvalidFallback;
       }
-    }, 1000);
+    }, 2500);
   }
 
   async function genSDPOnClick() {
@@ -262,9 +266,9 @@
       window.logger.logMessage(
         "[New Chat Subpage]: Invalid conversation info received.",
       );
-      // Regenerate conversation
-      await generateAnswer(conversation_info);
-      return;
+      throw new Error(
+        `Answer does not match the current offer (expected ${conversation_id}, got ${conversation_info.conv_id}).`,
+      );
     }
 
     window.logger.logMessage(
@@ -327,6 +331,7 @@
     }
 
     const dropPhase = phase; // IDLE = callee side, OFFER_READY = caller side
+    dropErrorText = "";
     isDragOver = false;
     phase = Phase.READING_DROP;
     window.logger.logMessage(
@@ -355,16 +360,26 @@
 
       if (dropPhase === Phase.IDLE) {
         // No generation yet: this is the callee side
+        if (conversation_info.isoffer !== true) {
+          throw new Error(
+            "This is an answer file, not an offer. Drop it on the page that is waiting for the answer.",
+          );
+        }
         await generateAnswer(conversation_info);
       } else {
         // Offer already generated: assume the dropped file is the answer
+        if (conversation_info.isoffer !== false) {
+          throw new Error(
+            "This is an offer file. Only the matching answer can be dropped here.",
+          );
+        }
         await validateConversation(conversation_info);
       }
     } catch (error) {
       window.logger.logMessage(
         `[New Chat Subpage]: Error during SDP drop: (${error.message})`,
       );
-      markDropInvalid(dropPhase);
+      markDropInvalid(dropPhase, error.message);
     }
   }
 
