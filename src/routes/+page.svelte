@@ -23,6 +23,7 @@
   let draftMessage = "";
   let sendingMessage = false;
   let sendingFile = false;
+  let isFileDragOver = false;
   let fileInput = null;
   let rtcEventUnsubscribe = null;
   let message_seq = 0;
@@ -38,6 +39,9 @@
       ? conversations.find((conv) => conv.id === clinfo.conversation_id) ?? null
       : null;
   $: chatConnected = clinfo.loaded && activeConversation?.state === "connected";
+  $: if (!clinfo.loaded || !chatConnected || sendingFile) {
+    isFileDragOver = false;
+  }
   $: if (storageLoaded) {
     conversations;
     scheduleConversationSave();
@@ -508,10 +512,7 @@
     }
   }
 
-  async function handleFileSelected(event) {
-    const input = event.currentTarget;
-    const files = input.files ? Array.from(input.files) : [];
-    input.value = "";
+  async function sendSelectedFiles(files) {
     if (files.length === 0 || sendingFile) return;
     const convId = clinfo.conversation_id;
     if (!Number.isSafeInteger(convId) || !chatConnected) return;
@@ -535,6 +536,46 @@
     } finally {
       sendingFile = false;
     }
+  }
+
+  async function handleFileSelected(event) {
+    const input = event.currentTarget;
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = "";
+    await sendSelectedFiles(files);
+  }
+
+  function hasDraggedFiles(event) {
+    const types = event.dataTransfer?.types;
+    return types ? Array.from(types).includes("Files") : false;
+  }
+
+  function handleChatDragOver(event) {
+    if (!clinfo.loaded || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    if (!chatConnected || sendingFile) {
+      event.dataTransfer.dropEffect = "none";
+      isFileDragOver = false;
+      return;
+    }
+    event.dataTransfer.dropEffect = "copy";
+    isFileDragOver = true;
+  }
+
+  function handleChatDragLeave(event) {
+    if (!isFileDragOver) return;
+    if (event.relatedTarget && event.currentTarget.contains(event.relatedTarget)) return;
+    isFileDragOver = false;
+  }
+
+  function handleChatDrop(event) {
+    if (!clinfo.loaded) return;
+    const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+    if (!hasDraggedFiles(event) && files.length === 0) return;
+    event.preventDefault();
+    isFileDragOver = false;
+    if (!chatConnected || sendingFile || files.length === 0) return;
+    void sendSelectedFiles(files);
   }
 
   async function selectConversation(convId) {
@@ -651,7 +692,14 @@
       </div>
     </div>
 
-    <div class="main-chat">
+    <div
+      class="main-chat"
+      role="region"
+      aria-label="Chat"
+      ondragover={handleChatDragOver}
+      ondragleave={handleChatDragLeave}
+      ondrop={handleChatDrop}
+    >
       <div class="chat-header">
         {clinfo.conversation_name}
         {#if activeConversation}
@@ -717,6 +765,11 @@
               bind:this={chat_subpage}
             />
           {/key}
+        </div>
+      {/if}
+      {#if isFileDragOver}
+        <div class="file-drop-overlay" role="status" aria-live="polite">
+          <span>Drop files to send</span>
         </div>
       {/if}
     </div>
@@ -886,6 +939,23 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    position: relative;
+  }
+
+  .file-drop-overlay {
+    position: absolute;
+    inset: 10px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    border: 2px dashed var(--clr-primary-a30);
+    border-radius: 20px;
+    background-color: var(--clr-surface-a20);
+    color: var(--clr-light-a0);
+    font-size: 20px;
+    font-weight: 600;
   }
 
   .chat-header {
