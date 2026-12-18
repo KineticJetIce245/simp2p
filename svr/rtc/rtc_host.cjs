@@ -49,12 +49,12 @@ const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 GiB
 const FILE_BUFFER_HIGH_WATER = 1024 * 1024;
 const CHANNEL_OPEN_TIMEOUT_MS = 15 * 1000;
 const CONNECTION_TIMEOUT_MS = 15 * 1000;
-const FILE_ACCEPT_TIMEOUT_MS = 5 * 60 * 1000;
 const FILE_FINISH_TIMEOUT_MS = 5 * 60 * 1000;
 const TRANSFER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const fileChannelStates = new Map(); // conv_id -> active file channel state
 const activeOutgoingTransfers = new Map(); // transfer_id -> outgoing transfer record
+const activeIncomingTransfers = new Map(); // transfer_id -> incoming transfer/invitation record
 
 function emitEvent(payload) {
   try {
@@ -286,12 +286,6 @@ function failOutgoing(state, outgoing, message, eventState = "failed") {
   activeOutgoingTransfers.delete(outgoing.id);
   if (state.outgoing === outgoing) state.outgoing = null;
   emitFileEvent(state, "send", eventState, outgoing, { error: message });
-  if (outgoing.rejectAccepted) {
-    const reject = outgoing.rejectAccepted;
-    outgoing.resolveAccepted = null;
-    outgoing.rejectAccepted = null;
-    reject(new Error(message));
-  }
   if (outgoing.rejectFinish) {
     const reject = outgoing.rejectFinish;
     outgoing.resolveFinish = null;
@@ -301,10 +295,6 @@ function failOutgoing(state, outgoing, message, eventState = "failed") {
 }
 
 function clearOutgoingTimers(outgoing) {
-  if (outgoing.acceptTimer) {
-    clearTimeout(outgoing.acceptTimer);
-    outgoing.acceptTimer = null;
-  }
   if (outgoing.finishTimer) {
     clearTimeout(outgoing.finishTimer);
     outgoing.finishTimer = null;
@@ -330,6 +320,7 @@ async function failIncoming(state, incoming, message, eventState = "failed", not
   if (!incoming || incoming.settled) return;
   incoming.settled = true;
   incoming.aborted = true;
+  activeIncomingTransfers.delete(incoming.id);
   if (state.incoming === incoming) state.incoming = null;
   emitFileEvent(state, "receive", eventState, incoming, { error: message });
   if (notifyPeer) {
@@ -384,21 +375,45 @@ async function handleFileStart(state, msg) {
     received: 0,
     written: 0,
     sessionId: null,
-    status: "prompting",
+    status: "invited",
     ending: false,
     aborted: false,
     settled: false,
     writeChain: Promise.resolve(),
+    state,
   };
   state.incoming = incoming;
-  emitFileEvent(state, "receive", "waiting", incoming);
+  activeIncomingTransfers.set(incoming.id, incoming);
+  emitFileEvent(state, "receive", "invited", incoming);
+}
+
+async function acceptFileInvite(transfer_id) {
+  if (!isValidTransferId(transfer_id)) {
+    throw new Error("Invalid file transfer id.");
+  }
+  const incoming = activeIncomingTransfers.get(transfer_id);
+  if (!incoming || incoming.status !== "invited") {
+    throw new Error("File invitation is no longer pending.");
+  }
+  const state = incoming.state;
+  if (incoming.settled || incoming.aborted || state.closed || state.incoming !== incoming) {
+    activeIncomingTransfers.delete(transfer_id);
+    throw new Error("File invitation is no longer active.");
+  }
+  if (state.channel.readyState !== "open") {
+    await failIncoming(state, incoming, "File data channel is not open.", "failed", false);
+    throw new Error("File data channel is not open.");
+  }
+
+  incoming.status = "prompting";
+  emitFileEvent(state, "receive", "prompting", incoming);
 
   let opened;
   try {
-    opened = await window.incomingFiles.open({ name: meta.name, size: meta.size });
+    opened = await window.incomingFiles.open({ name: incoming.name, size: incoming.size });
   } catch (error) {
     await failIncoming(state, incoming, error?.message ?? "Unable to open the save dialog.", "failed", true);
-    return;
+    throw new Error(error?.message ?? "Unable to open the save dialog.");
   }
 
   if (incoming.aborted || incoming.settled || state.incoming !== incoming) {
@@ -409,11 +424,12 @@ async function handleFileStart(state, msg) {
         window.logger.warnMessage(`[RTC Host]: Unable to discard a cancelled file session (${error.message}).`);
       }
     }
-    return;
+    throw new Error("File invitation is no longer active.");
   }
 
   if (!opened || !opened.accepted || !opened.session_id) {
     incoming.settled = true;
+    activeIncomingTransfers.delete(incoming.id);
     clearIncoming(state, incoming);
     emitFileEvent(state, "receive", "cancelled", incoming);
     try {
@@ -421,7 +437,7 @@ async function handleFileStart(state, msg) {
     } catch (error) {
       window.logger.warnMessage(`[RTC Host]: Unable to notify peer about a cancelled transfer (${error.message}).`);
     }
-    return;
+    return { accepted: false, reason: "cancelled" };
   }
 
   incoming.sessionId = opened.session_id;
@@ -430,9 +446,32 @@ async function handleFileStart(state, msg) {
     sendFileControl(state, { type: "file-accept", id: incoming.id });
   } catch (error) {
     await failIncoming(state, incoming, error.message, "failed", false);
-    return;
+    throw new Error(error.message);
   }
   emitFileEvent(state, "receive", "receiving", incoming);
+  return { accepted: true };
+}
+
+function declineFileInvite(transfer_id) {
+  if (!isValidTransferId(transfer_id)) {
+    throw new Error("Invalid file transfer id.");
+  }
+  const incoming = activeIncomingTransfers.get(transfer_id);
+  if (!incoming || incoming.status !== "invited") {
+    throw new Error("File invitation is no longer pending.");
+  }
+  const state = incoming.state;
+  incoming.settled = true;
+  incoming.aborted = true;
+  activeIncomingTransfers.delete(incoming.id);
+  clearIncoming(state, incoming);
+  emitFileEvent(state, "receive", "cancelled", incoming);
+  try {
+    sendFileControl(state, { type: "file-reject", id: incoming.id, reason: "cancelled" });
+  } catch (error) {
+    window.logger.warnMessage(`[RTC Host]: Unable to notify peer about a declined invitation (${error.message}).`);
+  }
+  return { declined: true };
 }
 
 function handleFileAccept(state, msg) {
@@ -441,17 +480,7 @@ function handleFileAccept(state, msg) {
     return;
   }
   outgoing.accepted = true;
-  if (outgoing.acceptTimer) {
-    clearTimeout(outgoing.acceptTimer);
-    outgoing.acceptTimer = null;
-  }
-  emitFileEvent(state, "send", "sending", outgoing);
-  if (outgoing.resolveAccepted) {
-    const resolve = outgoing.resolveAccepted;
-    outgoing.resolveAccepted = null;
-    outgoing.rejectAccepted = null;
-    resolve();
-  }
+  emitFileEvent(state, "send", "accepted", outgoing);
 }
 
 function handleFileReject(state, msg) {
@@ -562,6 +591,7 @@ async function handleFileEnd(state, msg) {
     const result = await window.incomingFiles.finish(incoming.sessionId);
     if (incoming.aborted || incoming.settled) return;
     incoming.settled = true;
+    activeIncomingTransfers.delete(incoming.id);
     clearIncoming(state, incoming);
     emitFileEvent(state, "receive", "completed", incoming, {
       path: result.path,
@@ -711,27 +741,10 @@ async function beginFileSend(conv_id, meta) {
     ending: false,
     settled: false,
     state,
-    acceptTimer: null,
     finishTimer: null,
-    resolveAccepted: null,
-    rejectAccepted: null,
     resolveFinish: null,
     rejectFinish: null,
   };
-  outgoing.acceptedPromise = new Promise((resolve, reject) => {
-    outgoing.resolveAccepted = resolve;
-    outgoing.rejectAccepted = reject;
-  });
-  outgoing.acceptTimer = setTimeout(() => {
-    if (state.outgoing === outgoing && !outgoing.accepted && !outgoing.settled) {
-      try {
-        sendFileControl(state, { type: "file-cancel", id: transferId });
-      } catch (error) {
-        window.logger.warnMessage(`[RTC Host]: Unable to cancel a timed-out file offer (${error.message}).`);
-      }
-      failOutgoing(state, outgoing, "Timed out waiting for the other side to accept the file.", "failed");
-    }
-  }, FILE_ACCEPT_TIMEOUT_MS);
 
   state.outgoing = outgoing;
   activeOutgoingTransfers.set(transferId, outgoing);
@@ -748,7 +761,6 @@ async function beginFileSend(conv_id, meta) {
   if (!outgoing.settled) {
     emitFileEvent(state, "send", "waiting", outgoing);
   }
-  await outgoing.acceptedPromise;
   return { transfer_id: transferId };
 }
 
@@ -1263,4 +1275,12 @@ window.rtchost.onFileSendEndRequest(async (transfer_id) => {
 
 window.rtchost.onFileSendCancelRequest(async (transfer_id) => {
   return cancelFileSend(transfer_id);
+});
+
+window.rtchost.onFileInviteAcceptRequest(async (transfer_id) => {
+  return await acceptFileInvite(transfer_id);
+});
+
+window.rtchost.onFileInviteDeclineRequest(async (transfer_id) => {
+  return declineFileInvite(transfer_id);
 });

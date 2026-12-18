@@ -24,9 +24,11 @@
   let sendingMessage = false;
   let sendingFile = false;
   let fileInput = null;
-  let transferStatus = null;
   let rtcEventUnsubscribe = null;
   let message_seq = 0;
+  const latestTransferEvents = Object.create(null);
+  const fileAcceptWaiters = Object.create(null);
+  let activeOutgoingTransferId = null;
 
   function formatMessageTime(timestamp) {
     return new Date(timestamp).toLocaleString("en-CA", {
@@ -62,48 +64,94 @@
     ref.addMessage(message);
   }
 
-  function formatBytes(bytes) {
-    const value = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
-    if (value < 1024) return `${value} B`;
-    const units = ["KiB", "MiB", "GiB"];
-    let scaled = value;
-    let unitIndex = -1;
-    do {
-      scaled /= 1024;
-      unitIndex += 1;
-    } while (scaled >= 1024 && unitIndex < units.length - 1);
-    return `${scaled.toFixed(scaled >= 10 ? 1 : 2)} ${units[unitIndex]}`;
+  function upsertFileCard(payload) {
+    const ref = chat_subpage?.self;
+    if (!ref || typeof ref.upsertFileMessage !== "function") {
+      window.logger.warnMessage("[Main Page]: Unable to show file card: chat subpage reference is not defined");
+      return;
+    }
+    csubref = ref;
+    ref.upsertFileMessage(payload.transfer_id, {
+      kind: "file",
+      transfer_id: payload.transfer_id,
+      direction: payload.direction === "receive" ? "receive" : "send",
+      state: typeof payload.state === "string" ? payload.state : "unknown",
+      name: typeof payload.name === "string" && payload.name.length > 0 ? payload.name : "file",
+      total: Number.isFinite(payload.total) ? Math.max(0, payload.total) : 0,
+      transferred: Number.isFinite(payload.transferred) ? Math.max(0, payload.transferred) : 0,
+      error: typeof payload.error === "string" ? payload.error : "",
+      path: typeof payload.path === "string" ? payload.path : "",
+      isLocal: payload.direction !== "receive",
+      time: formatMessageTime(Date.now()),
+    });
   }
 
-  function transferStatusText(status) {
-    const name = status.name || "file";
-    const total = status.total;
-    const transferred = total > 0 ? Math.min(status.transferred, total) : status.transferred;
-    const pct = total > 0 ? Math.min(100, Math.floor((transferred / total) * 100)) : 0;
-    switch (status.state) {
-      case "waiting":
-        return status.direction === "receive"
-          ? `Incoming file "${name}" (${formatBytes(total)}): choose where to save it...`
-          : `Waiting for the other side to accept "${name}" (${formatBytes(total)})...`;
-      case "sending":
-        return `Sending "${name}": ${pct}% (${formatBytes(transferred)} / ${formatBytes(total)})`;
-      case "receiving":
-        return `Receiving "${name}": ${pct}% (${formatBytes(transferred)} / ${formatBytes(total)})`;
-      case "completed":
-        return status.direction === "receive"
-          ? `Received "${name}" (${formatBytes(total)}) and saved to ${status.path}`
-          : `Sent "${name}" (${formatBytes(total)}).`;
-      case "cancelled":
-        return `File transfer cancelled: "${name}".`;
-      case "failed":
-        return `File transfer failed for "${name}": ${status.error || "unknown error"}`;
-      default:
-        return `File transfer status: ${status.state}`;
+  function settleTransferWaiters(transferId, payload) {
+    const waiters = fileAcceptWaiters[transferId];
+    if (!waiters) return;
+    if (payload.state === "accepted" || payload.state === "sending" || payload.state === "completed") {
+      delete fileAcceptWaiters[transferId];
+      for (const waiter of waiters) waiter.resolve();
+    } else if (payload.state === "cancelled" || payload.state === "failed") {
+      delete fileAcceptWaiters[transferId];
+      const error = new Error(payload.error || `File transfer ${payload.state}.`);
+      for (const waiter of waiters) waiter.reject(error);
+    }
+  }
+
+  function waitForFileAcceptance(transferId) {
+    const latest = latestTransferEvents[transferId];
+    if (latest) {
+      if (latest.state === "accepted" || latest.state === "sending" || latest.state === "completed") {
+        return Promise.resolve();
+      }
+      if (latest.state === "cancelled" || latest.state === "failed") {
+        return Promise.reject(new Error(latest.error || `File transfer ${latest.state}.`));
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const waiters = fileAcceptWaiters[transferId] ?? [];
+      waiters.push({ resolve, reject });
+      fileAcceptWaiters[transferId] = waiters;
+    });
+  }
+
+  async function handleFileCardAction(action, msg) {
+    const transferId = msg?.transfer_id;
+    if (typeof transferId !== "string") return;
+    try {
+      if (action === "accept") {
+        await window.rtchost.acceptFileInvite(transferId);
+      } else if (action === "decline") {
+        await window.rtchost.declineFileInvite(transferId);
+      } else if (action === "cancel") {
+        await window.rtchost.cancelFileSend(transferId);
+      }
+    } catch (error) {
+      window.logger.logMessage(`[Main Page]: File card action "${action}" failed: ${error.message}`);
+    }
+  }
+
+  async function cancelActiveOutgoingTransfer() {
+    const transferId = activeOutgoingTransferId;
+    if (transferId === null) return;
+    activeOutgoingTransferId = null;
+    try {
+      await window.rtchost.cancelFileSend(transferId);
+    } catch (error) {
+      window.logger.logMessage(`[Main Page]: Unable to cancel file transfer: ${error.message}`);
     }
   }
 
   function handleRtcEvent(payload) {
     if (!payload || typeof payload !== "object") return;
+    if (payload.type === "file-transfer" && typeof payload.transfer_id === "string") {
+      latestTransferEvents[payload.transfer_id] = payload;
+      settleTransferWaiters(payload.transfer_id, payload);
+      if (!clinfo.loaded || payload.conv_id !== clinfo.conversation_id) return;
+      upsertFileCard(payload);
+      return;
+    }
     if (!clinfo.loaded || payload.conv_id !== clinfo.conversation_id) return;
     if (payload.type === "chat-message") {
       if (typeof payload.text !== "string" || payload.text.length === 0) return;
@@ -113,20 +161,6 @@
       } catch (error) {
         window.logger.warnMessage(`[Main Page]: ${error.message}`);
       }
-      return;
-    }
-    if (payload.type === "file-transfer") {
-      transferStatus = {
-        conv_id: payload.conv_id,
-        transfer_id: payload.transfer_id,
-        direction: payload.direction === "receive" ? "receive" : "send",
-        state: typeof payload.state === "string" ? payload.state : "unknown",
-        name: typeof payload.name === "string" ? payload.name : "",
-        total: Number.isFinite(payload.total) ? payload.total : 0,
-        transferred: Number.isFinite(payload.transferred) ? payload.transferred : 0,
-        error: typeof payload.error === "string" ? payload.error : "",
-        path: typeof payload.path === "string" ? payload.path : "",
-      };
     }
   }
 
@@ -138,6 +172,7 @@
   });
 
   onDestroy(() => {
+    void cancelActiveOutgoingTransfer();
     if (typeof rtcEventUnsubscribe === "function") {
       try {
         rtcEventUnsubscribe();
@@ -150,7 +185,6 @@
   async function enterConversation(info = {}) {
     const title = typeof info.title === "string" ? info.title.trim() : "";
     draftMessage = "";
-    transferStatus = null;
     clinfo = {
       loaded: true,
       conversation_name: title || "New Chat",
@@ -206,6 +240,8 @@
         size: file.size,
       });
       transferId = started.transfer_id;
+      activeOutgoingTransferId = transferId;
+      await waitForFileAcceptance(transferId);
       let offset = 0;
       while (offset < file.size) {
         const buffer = await file.slice(offset, offset + FILE_CHUNK_SIZE).arrayBuffer();
@@ -226,6 +262,9 @@
         }
       }
     } finally {
+      if (activeOutgoingTransferId === transferId) {
+        activeOutgoingTransferId = null;
+      }
       sendingFile = false;
     }
   }
@@ -241,12 +280,12 @@
   officia deserunt mollit anim id est laborum.`;
 
   async function switchConversation() {
+    await cancelActiveOutgoingTransfer();
     let newMessagesLog = [
       { id: "1", text: testText, isLocal: false },
       { id: "2", text: "Hi! How are you?", isLocal: true },
     ];
     draftMessage = "";
-    transferStatus = null;
     clinfo = {
       loaded: true,
       conversation_name: "Conversation 1",
@@ -261,10 +300,10 @@
     }
   }
 
-  function startNewChat() {
+  async function startNewChat() {
+    await cancelActiveOutgoingTransfer();
     clinfo = structuredClone(new_chat_load_info);
     draftMessage = "";
-    transferStatus = null;
   }
 </script>
 
@@ -303,16 +342,8 @@
       </div>
       {#if clinfo.loaded}
         <div class="chat-holder">
-          <ChatSubpage bind:this={chat_subpage} />
+          <ChatSubpage bind:this={chat_subpage} onFileAction={handleFileCardAction} />
         </div>
-        {#if transferStatus}
-          <div class="transfer-status" role="status" aria-live="polite">
-            <span>{transferStatusText(transferStatus)}</span>
-            {#if transferStatus.total > 0 && (transferStatus.state === "sending" || transferStatus.state === "receiving")}
-              <progress value={transferStatus.transferred} max={transferStatus.total}></progress>
-            {/if}
-          </div>
-        {/if}
         <input
           type="file"
           bind:this={fileInput}
@@ -433,22 +464,6 @@
     flex: 1;
     padding: 20px;
     overflow-y: auto;
-  }
-
-  .transfer-status {
-    margin: 0 20px;
-    padding: 10px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 14px;
-    color: var(--clr-light-a0);
-    word-break: break-word;
-  }
-
-  .transfer-status progress {
-    width: 100%;
-    height: 8px;
   }
 
   .chat-input {

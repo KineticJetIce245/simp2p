@@ -327,6 +327,22 @@ ipcMain.handle("rtchost-file-send-cancel", async (event, transfer_id) => {
   return proxyToRtcHost("rtchost-on-file-send-cancel-request", transfer_id);
 });
 
+ipcMain.handle("rtchost-file-invite-accept", async (event, transfer_id) => {
+  assertTrustedSender(event);
+  assertTransferId(transfer_id);
+  return proxyToRtcHostWithTimeout(
+    FILE_IPC_TIMEOUT_MS,
+    "rtchost-on-file-invite-accept-request",
+    transfer_id,
+  );
+});
+
+ipcMain.handle("rtchost-file-invite-decline", async (event, transfer_id) => {
+  assertTrustedSender(event);
+  assertTransferId(transfer_id);
+  return proxyToRtcHost("rtchost-on-file-invite-decline-request", transfer_id);
+});
+
 const ALLOWED_RTC_EVENTS = new Set(["conversation-ready", "chat-message", "file-transfer"]);
 
 ipcMain.on("rtchost-event", (event, payload) => {
