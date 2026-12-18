@@ -53,6 +53,8 @@ contextBridge.exposeInMainWorld("rtchost", {
     registerRequestHandler("rtchost-on-file-invite-accept-request", callback),
   onFileInviteDeclineRequest: (callback) =>
     registerRequestHandler("rtchost-on-file-invite-decline-request", callback),
+  onCloseConversationRequest: (callback) =>
+    registerRequestHandler("rtchost-on-close-conversation-request", callback),
   emitEvent: (payload) => ipcRenderer.send("rtchost-event", payload),
 
   // Main window side: UI calls.
@@ -77,6 +79,8 @@ contextBridge.exposeInMainWorld("rtchost", {
     ipcRenderer.invoke("rtchost-file-invite-accept", transfer_id),
   declineFileInvite: (transfer_id) =>
     ipcRenderer.invoke("rtchost-file-invite-decline", transfer_id),
+  closeConversation: (conv_id) =>
+    ipcRenderer.invoke("rtchost-close-conversation", conv_id),
   onEvent: (callback) => {
     if (typeof callback !== "function") {
       return () => {};

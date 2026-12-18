@@ -19,7 +19,6 @@
   // Only one chat subpage instance is used,
   // switching conversation only loads new messages into it
   let chat_subpage;
-  let csubref;
   let draftMessage = "";
   let sendingMessage = false;
   let sendingFile = false;
@@ -29,6 +28,48 @@
   const latestTransferEvents = Object.create(null);
   const fileAcceptWaiters = Object.create(null);
   let activeOutgoingTransferId = null;
+  let activeOutgoingTransferConvId = null;
+  let conversations = [];
+
+  $: activeConversation = clinfo.loaded
+    ? conversations.find((conv) => conv.id === clinfo.conversation_id) ?? null
+    : null;
+  $: chatConnected = activeConversation?.state === "connected";
+
+  function findConversation(convId) {
+    return conversations.find((conv) => conv.id === convId) ?? null;
+  }
+
+  function sortConversations(list) {
+    return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  function conversationStateLabel(state) {
+    if (state === "connected") return "Connected";
+    if (state === "disconnected") return "Disconnected";
+    return "Connecting";
+  }
+
+  function formatConversationTime(timestamp) {
+    const date = new Date(timestamp);
+    const now = new Date();
+    if (date.toDateString() === now.toDateString()) {
+      return date.toLocaleTimeString("en-CA", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+    }
+    return date.toLocaleDateString("en-CA");
+  }
+
+  function renderConversationHistory(history) {
+    const ref = chat_subpage?.self;
+    if (!ref || typeof ref.switchMessages !== "function") {
+      return;
+    }
+    ref.switchMessages(history);
+  }
 
   function formatMessageTime(timestamp) {
     return new Date(timestamp).toLocaleString("en-CA", {
@@ -52,28 +93,45 @@
     };
   }
 
-  function addMessageToChat(message) {
-    const ref = chat_subpage?.self;
-    if (!ref || typeof ref.addMessage !== "function") {
-      window.logger.logMessage(
-        "[Main Page]: Unable to load message on the chat subpage: subpage reference is not defined",
-      );
-      throw new Error("Chat subpage reference is not defined");
+  function appendConversationMessage(convId, message, incrementUnread = false) {
+    const isActive = clinfo.loaded && clinfo.conversation_id === convId;
+    let updatedHistory = null;
+    let found = false;
+    const next = conversations.map((conv) => {
+      if (conv.id !== convId) return conv;
+      found = true;
+      updatedHistory = [...conv.history, message];
+      return {
+        ...conv,
+        history: updatedHistory,
+        updatedAt: Date.now(),
+        unread: isActive ? 0 : incrementUnread ? conv.unread + 1 : conv.unread,
+      };
+    });
+    if (!found) {
+      window.logger.warnMessage(`[Main Page]: Message received for unknown conversation ${convId}`);
+      return;
     }
-    csubref = ref;
-    ref.addMessage(message);
+    conversations = sortConversations(next);
+    if (isActive) {
+      renderConversationHistory(updatedHistory);
+    }
   }
 
   function upsertFileCard(payload) {
-    const ref = chat_subpage?.self;
-    if (!ref || typeof ref.upsertFileMessage !== "function") {
-      window.logger.warnMessage("[Main Page]: Unable to show file card: chat subpage reference is not defined");
-      return;
-    }
-    csubref = ref;
-    ref.upsertFileMessage(payload.transfer_id, {
+    const convId = payload.conv_id;
+    const conversation = findConversation(convId);
+    if (!conversation) return;
+    const transferId = payload.transfer_id;
+    const isActive = clinfo.loaded && clinfo.conversation_id === convId;
+    const alreadyExists = conversation.history.some(
+      (msg) => msg.kind === "file" && msg.transfer_id === transferId,
+    );
+    const isNewInvite =
+      !alreadyExists && payload.direction === "receive" && payload.state === "invited";
+    const patch = {
       kind: "file",
-      transfer_id: payload.transfer_id,
+      transfer_id: transferId,
       direction: payload.direction === "receive" ? "receive" : "send",
       state: typeof payload.state === "string" ? payload.state : "unknown",
       name: typeof payload.name === "string" && payload.name.length > 0 ? payload.name : "file",
@@ -83,7 +141,76 @@
       path: typeof payload.path === "string" ? payload.path : "",
       isLocal: payload.direction !== "receive",
       time: formatMessageTime(Date.now()),
+    };
+    let updatedHistory = null;
+    const next = conversations.map((conv) => {
+      if (conv.id !== convId) return conv;
+      const index = conv.history.findIndex(
+        (msg) => msg.kind === "file" && msg.transfer_id === transferId,
+      );
+      if (index === -1) {
+        updatedHistory = [...conv.history, { id: `file-${transferId}`, ...patch }];
+      } else {
+        updatedHistory = conv.history.map((msg, i) =>
+          i === index ? { ...msg, ...patch, time: msg.time ?? patch.time } : msg,
+        );
+      }
+      return {
+        ...conv,
+        history: updatedHistory,
+        updatedAt: Date.now(),
+        unread: isActive ? 0 : isNewInvite ? conv.unread + 1 : conv.unread,
+      };
     });
+    conversations = sortConversations(next);
+    if (isActive) {
+      renderConversationHistory(updatedHistory);
+    }
+  }
+
+  function handlePendingConversation(info = {}) {
+    const convId = info.conv_id;
+    if (!Number.isSafeInteger(convId)) return;
+    const nextState =
+      info.state === "connected"
+        ? "connected"
+        : info.state === "disconnected"
+          ? "disconnected"
+          : "connecting";
+    const title = typeof info.title === "string" ? info.title.trim() : "";
+    const existing = findConversation(convId);
+    if (!existing) {
+      const now = Date.now();
+      conversations = [
+        {
+          id: convId,
+          name: title || "New Chat",
+          state: nextState,
+          createdAt: now,
+          updatedAt: now,
+          unread: 0,
+          history: [],
+        },
+        ...conversations,
+      ];
+      return;
+    }
+    conversations = conversations.map((conv) =>
+      conv.id === convId
+        ? {
+            ...conv,
+            name: nextState === "connecting" && title ? title : conv.name,
+            state: nextState,
+            updatedAt: nextState === "disconnected" ? Date.now() : conv.updatedAt,
+          }
+        : conv,
+    );
+  }
+
+  function updateConversationState(convId, state) {
+    conversations = conversations.map((conv) =>
+      conv.id === convId ? { ...conv, state } : conv,
+    );
   }
 
   function settleTransferWaiters(transferId, payload) {
@@ -136,6 +263,7 @@
     const transferId = activeOutgoingTransferId;
     if (transferId === null) return;
     activeOutgoingTransferId = null;
+    activeOutgoingTransferConvId = null;
     try {
       await window.rtchost.cancelFileSend(transferId);
     } catch (error) {
@@ -143,24 +271,35 @@
     }
   }
 
+  async function cancelOutgoingForConversation(convId) {
+    if (activeOutgoingTransferId !== null && activeOutgoingTransferConvId === convId) {
+      await cancelActiveOutgoingTransfer();
+    }
+  }
+
   function handleRtcEvent(payload) {
     if (!payload || typeof payload !== "object") return;
+    if (payload.type === "conversation-state" && Number.isSafeInteger(payload.conv_id)) {
+      const nextState =
+        payload.state === "connected"
+          ? "connected"
+          : payload.state === "disconnected"
+            ? "disconnected"
+            : "connecting";
+      updateConversationState(payload.conv_id, nextState);
+      return;
+    }
     if (payload.type === "file-transfer" && typeof payload.transfer_id === "string") {
       latestTransferEvents[payload.transfer_id] = payload;
       settleTransferWaiters(payload.transfer_id, payload);
-      if (!clinfo.loaded || payload.conv_id !== clinfo.conversation_id) return;
       upsertFileCard(payload);
       return;
     }
-    if (!clinfo.loaded || payload.conv_id !== clinfo.conversation_id) return;
     if (payload.type === "chat-message") {
       if (typeof payload.text !== "string" || payload.text.length === 0) return;
+      if (!findConversation(payload.conv_id)) return;
       const receivedAt = Number.isFinite(payload.received_at) ? payload.received_at : Date.now();
-      try {
-        addMessageToChat(createMessage(payload.text, false, receivedAt));
-      } catch (error) {
-        window.logger.warnMessage(`[Main Page]: ${error.message}`);
-      }
+      appendConversationMessage(payload.conv_id, createMessage(payload.text, false, receivedAt), true);
     }
   }
 
@@ -183,30 +322,55 @@
   });
 
   async function enterConversation(info = {}) {
+    const convId = info.conv_id;
+    if (!Number.isSafeInteger(convId)) {
+      window.logger.warnMessage("[Main Page]: Ignoring conversation without a valid conversation id");
+      return;
+    }
     const title = typeof info.title === "string" ? info.title.trim() : "";
+    const now = Date.now();
     draftMessage = "";
+    let conversation = findConversation(convId);
+    if (!conversation) {
+      conversation = {
+        id: convId,
+        name: title || "New Chat",
+        state: "connected",
+        createdAt: now,
+        updatedAt: now,
+        unread: 0,
+        history: [],
+      };
+      conversations = [conversation, ...conversations];
+    } else {
+      conversations = conversations.map((conv) =>
+        conv.id === convId
+          ? { ...conv, name: title || conv.name, state: "connected", unread: 0 }
+          : conv,
+      );
+      conversation = findConversation(convId);
+    }
     clinfo = {
       loaded: true,
-      conversation_name: title || "New Chat",
-      conversation_id: info.conv_id ?? null,
+      conversation_name: conversation.name,
+      conversation_id: convId,
     };
     await tick(); // wait for chat subpage to be rendered
-    csubref = chat_subpage.self;
+    renderConversationHistory(conversation.history);
   }
 
   // send text function
   async function sendText() {
     const msg = draftMessage;
-    if (msg.trim() === "" || sendingMessage || !clinfo.loaded) {
+    if (msg.trim() === "" || sendingMessage || !clinfo.loaded || !chatConnected) {
       return;
     }
+    const convId = clinfo.conversation_id;
+    if (!Number.isSafeInteger(convId)) return;
     sendingMessage = true;
     try {
-      if (Number.isSafeInteger(clinfo.conversation_id)) {
-        await window.rtchost.sendChatMessage(clinfo.conversation_id, msg);
-      }
-      await tick();
-      addMessageToChat(createMessage(msg, true));
+      await window.rtchost.sendChatMessage(convId, msg);
+      appendConversationMessage(convId, createMessage(msg, true));
       draftMessage = "";
     } catch (error) {
       window.logger.logMessage(`[Main Page]: Unable to send message: ${error.message}`);
@@ -217,7 +381,7 @@
   }
 
   function chooseFile() {
-    if (!Number.isSafeInteger(clinfo.conversation_id) || !fileInput || sendingFile) {
+    if (!chatConnected || !Number.isSafeInteger(clinfo.conversation_id) || !fileInput || sendingFile) {
       return;
     }
     fileInput.value = "";
@@ -230,7 +394,7 @@
     input.value = "";
     if (!file || sendingFile) return;
     const convId = clinfo.conversation_id;
-    if (!Number.isSafeInteger(convId)) return;
+    if (!Number.isSafeInteger(convId) || !chatConnected) return;
 
     sendingFile = true;
     let transferId = null;
@@ -241,6 +405,7 @@
       });
       transferId = started.transfer_id;
       activeOutgoingTransferId = transferId;
+      activeOutgoingTransferConvId = convId;
       await waitForFileAcceptance(transferId);
       let offset = 0;
       while (offset < file.size) {
@@ -264,44 +429,55 @@
     } finally {
       if (activeOutgoingTransferId === transferId) {
         activeOutgoingTransferId = null;
+        activeOutgoingTransferConvId = null;
       }
       sendingFile = false;
     }
   }
 
-  let testText = `Lorem ipsum dolor sit amet,
-  consectetur adipiscing elit, sed do eiusmod
-  tempor incididunt ut labore et dolore magna aliqua.
-  Ut enim ad minim veniam, quis nostrud exercitation ullamco
-  laboris nisi ut aliquip ex ea commodo consequat. Duis
-  aute irure dolor in reprehenderit in voluptate velit esse
-  cillum dolore eu fugiat nulla pariatur. Excepteur sint
-  occaecat cupidatat non proident, sunt in culpa qui
-  officia deserunt mollit anim id est laborum.`;
-
-  async function switchConversation() {
-    await cancelActiveOutgoingTransfer();
-    let newMessagesLog = [
-      { id: "1", text: testText, isLocal: false },
-      { id: "2", text: "Hi! How are you?", isLocal: true },
-    ];
+  async function selectConversation(convId) {
+    const conv = findConversation(convId);
+    if (!conv || conv.state === "connecting") return;
+    if (clinfo.loaded && clinfo.conversation_id === convId) return;
     draftMessage = "";
+    conversations = conversations.map((item) =>
+      item.id === convId ? { ...item, unread: 0 } : item,
+    );
+    const selected = findConversation(convId);
+    if (!selected) return;
     clinfo = {
       loaded: true,
-      conversation_name: "Conversation 1",
-      conversation_id: null,
+      conversation_name: selected.name,
+      conversation_id: convId,
     };
-    await tick(); // wait for any re-rendering
-    csubref = chat_subpage.self; // reference is lost if component is re-rendered
-    if (csubref && csubref.switchMessages) {
-      csubref.switchMessages(newMessagesLog);
-    } else {
-      console.error("switchMessagesRef is not defined");
+    await tick();
+    renderConversationHistory(selected.history);
+  }
+
+  async function deleteConversation(convId, event) {
+    event?.stopPropagation();
+    const conv = findConversation(convId);
+    if (!conv) return;
+    const confirmed =
+      typeof window.confirm === "function"
+        ? window.confirm(`Delete conversation "${conv.name}"?`)
+        : true;
+    if (!confirmed) return;
+    const wasActive = clinfo.loaded && clinfo.conversation_id === convId;
+    await cancelOutgoingForConversation(convId);
+    conversations = conversations.filter((item) => item.id !== convId);
+    if (wasActive) {
+      clinfo = structuredClone(new_chat_load_info);
+      draftMessage = "";
+    }
+    try {
+      await window.rtchost.closeConversation(convId);
+    } catch (error) {
+      window.logger.logMessage(`[Main Page]: Unable to close conversation ${convId}: ${error.message}`);
     }
   }
 
-  async function startNewChat() {
-    await cancelActiveOutgoingTransfer();
+  function startNewChat() {
     clinfo = structuredClone(new_chat_load_info);
     draftMessage = "";
   }
@@ -312,16 +488,42 @@
     <div class="sidebar">
       <div class="sidebar-header">Web RTC</div>
       <div class="conversations">
-        <div
-          role="button"
-          aria-labelledby="Load Conversations"
-          tabindex="0"
-          onclick={switchConversation}
-          onkeydown={(e) => e.key === "Enter" && switchConversation()}
-          class="conversation"
-        >
-          Conversation 1
-        </div>
+        {#each conversations as conv (conv.id)}
+          <div
+            class="conversation-row {clinfo.loaded && clinfo.conversation_id === conv.id
+              ? 'active'
+              : ''}"
+          >
+            <button
+              type="button"
+              class="conversation-main"
+              disabled={conv.state === "connecting"}
+              onclick={() => selectConversation(conv.id)}
+              title={conv.name}
+            >
+              <span class="conversation-title">{conv.name}</span>
+              <span class="conversation-meta">
+                <span class="status-dot status-{conv.state}" aria-hidden="true"></span>
+                <span>{conversationStateLabel(conv.state)}</span>
+                <span>· {formatConversationTime(conv.updatedAt)}</span>
+                {#if conv.unread > 0 && !(clinfo.loaded && clinfo.conversation_id === conv.id)}
+                  <span class="unread-badge">{conv.unread > 99 ? "99+" : conv.unread}</span>
+                {/if}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="conversation-delete"
+              aria-label={`Delete conversation ${conv.name}`}
+              title="Delete conversation"
+              onclick={(event) => deleteConversation(conv.id, event)}
+            >
+              ×
+            </button>
+          </div>
+        {:else}
+          <p class="empty-conversations">No conversations yet.</p>
+        {/each}
       </div>
       <div
         role="button"
@@ -339,6 +541,12 @@
     <div class="main-chat">
       <div class="chat-header">
         {clinfo.conversation_name}
+        {#if clinfo.loaded && activeConversation}
+          <span class="header-status">
+            · <span class="status-dot status-{activeConversation.state}" aria-hidden="true"></span>
+            {conversationStateLabel(activeConversation.state)}
+          </span>
+        {/if}
       </div>
       {#if clinfo.loaded}
         <div class="chat-holder">
@@ -353,7 +561,8 @@
         <div class="chat-input">
           <input
             type="text"
-            placeholder="Type a message..."
+            placeholder={chatConnected ? "Type a message..." : "Conversation disconnected"}
+            disabled={!chatConnected}
             bind:value={draftMessage}
             onkeydown={(e) => {
               if (e.key === "Enter") {
@@ -364,14 +573,14 @@
           />
           <button
             onclick={chooseFile}
-            disabled={sendingFile || !Number.isSafeInteger(clinfo.conversation_id)}
+            disabled={sendingFile || !chatConnected || !Number.isSafeInteger(clinfo.conversation_id)}
             style="display:flex; align-items:center;"
           >
             <IconUploadFile />Send File
           </button>
           <button
             onclick={sendText}
-            disabled={sendingMessage}
+            disabled={sendingMessage || !chatConnected}
             style="display:flex; align-items:center;"
           >
             <IconSend />Send
@@ -379,7 +588,11 @@
         </div>
       {:else}
         <div class="newsubpage-holder">
-          <NewChatSubpage ready={enterConversation} bind:this={chat_subpage} />
+          <NewChatSubpage
+            ready={enterConversation}
+            onConversation={handlePendingConversation}
+            bind:this={chat_subpage}
+          />
         </div>
       {/if}
     </div>
@@ -422,12 +635,111 @@
     overflow-y: auto;
   }
 
-  .conversation {
-    padding: 10px 15px;
+  .conversation-row {
+    display: flex;
+    align-items: center;
     margin: 10px;
     border-radius: 10px;
+    border: 1px solid transparent;
+  }
+
+  .conversation-row:hover {
+    background-color: var(--clr-surface-a10);
+  }
+
+  .conversation-row.active {
+    border-color: var(--clr-primary-a30);
+    background-color: var(--clr-surface-tonal-a20);
+  }
+
+  .conversation-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 9px 12px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--clr-light-a0);
     cursor: pointer;
-    font-size: 18px;
+    text-align: left;
+    font-size: 16px;
+  }
+
+  .conversation-main:disabled {
+    cursor: default;
+    opacity: 0.75;
+  }
+
+  .conversation-title {
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .conversation-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--clr-primary-a30);
+  }
+
+  .status-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: var(--clr-warning-a10);
+  }
+
+  .status-dot.status-connected {
+    background-color: var(--clr-success-a10);
+  }
+
+  .status-dot.status-disconnected {
+    background-color: var(--clr-danger-a10);
+  }
+
+  .unread-badge {
+    margin-left: 2px;
+    padding: 1px 6px;
+    border-radius: 9px;
+    background-color: var(--clr-primary-a0);
+    color: var(--clr-light-a0);
+    font-size: 10px;
+    font-weight: bold;
+  }
+
+  .conversation-delete {
+    flex: 0 0 auto;
+    width: 30px;
+    height: 30px;
+    margin-right: 4px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--clr-danger-a10);
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .conversation-delete:hover {
+    background-color: var(--clr-danger-a0);
+    color: var(--clr-light-a0);
+  }
+
+  .empty-conversations {
+    margin: 14px;
+    font-size: 13px;
+    color: var(--clr-surface-tonal-a50);
+    text-align: center;
   }
 
   .new-chat {
@@ -458,6 +770,16 @@
     padding: 20px;
     font-weight: bold;
     font-size: 20px;
+    text-align: center;
+  }
+
+  .header-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: normal;
+    color: var(--clr-primary-a30);
   }
 
   .chat-holder {
@@ -492,6 +814,11 @@
   .chat-input button:disabled {
     cursor: not-allowed;
     opacity: 0.55;
+  }
+
+  .chat-input input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   .newsubpage-holder {

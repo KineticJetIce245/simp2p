@@ -229,9 +229,11 @@ function setupNewChatChannel(channel, conv_id) {
   channel.onopen = () => {
     window.logger.logMessage(`[RTC Host]: RTC Chat Channel opened for connection ID ${conv_id}.`);
     emitEvent({ type: "conversation-ready", conv_id });
+    emitEvent({ type: "conversation-state", conv_id, state: "connected" });
   };
   channel.onclose = () => {
     window.logger.logMessage(`[RTC Host]: RTC Chat Channel closed for connection ID ${conv_id}.`);
+    emitEvent({ type: "conversation-state", conv_id, state: "disconnected" });
   };
   channel.onmessage = (event) => {
     // Only log metadata: chat content is user data and must not be persisted
@@ -1057,8 +1059,13 @@ async function genOfferSdpAndIce(conv_id, conn_name, channels) {
     if (conn.connectionState === "connected") {
       window.logger.logMessage(`[RTC Host]: Peer connection established for connection ${conv_id}!`);
     }
-    if (conn.connectionState === "failed" || conn.connectionState === "disconnected") {
+    if (
+      conn.connectionState === "failed" ||
+      conn.connectionState === "disconnected" ||
+      conn.connectionState === "closed"
+    ) {
       window.logger.warnMessage(`[RTC Host]: Peer connection failed/disconnected for connection ${conv_id}.`);
+      emitEvent({ type: "conversation-state", conv_id, state: "disconnected" });
     }
   };
   await conn.setLocalDescription(await conn.createOffer());
@@ -1117,8 +1124,13 @@ async function genAnswerSdpAndIce(offer) {
       if (conn.connectionState === "connected") {
         window.logger.logMessage(`[RTC Host]: Peer connection established for connection ${offer.conv_id}!`);
       }
-      if (conn.connectionState === "failed" || conn.connectionState === "disconnected") {
+      if (
+        conn.connectionState === "failed" ||
+        conn.connectionState === "disconnected" ||
+        conn.connectionState === "closed"
+      ) {
         window.logger.warnMessage(`[RTC Host]: Peer connection failed/disconnected for connection ${offer.conv_id}.`);
+        emitEvent({ type: "conversation-state", conv_id: offer.conv_id, state: "disconnected" });
       }
     };
 
@@ -1241,6 +1253,45 @@ async function loadSdpAndIces(conv_info) {
   window.logger.logMessage(`[RTC Host]: All remote SDP and ICE candidates loaded for connection ID ${conv_info.conv_id}.`);
 }
 
+async function closeConversation(conv_id) {
+  assertSafeConvId(conv_id);
+  const fileState = fileChannelStates.get(conv_id);
+  if (fileState) {
+    if (fileState.outgoing) {
+      failOutgoing(fileState, fileState.outgoing, "Conversation closed.", "cancelled");
+    }
+    if (fileState.incoming) {
+      await failIncoming(fileState, fileState.incoming, "Conversation closed.", "cancelled", false);
+    }
+    fileChannelStates.delete(conv_id);
+  }
+
+  const conv = conv_table[conv_id];
+  if (!conv) {
+    return { closed: false };
+  }
+  for (const conn of Object.values(conv.connections || {})) {
+    for (const channel of Object.values(conn.channels || {})) {
+      try {
+        channel.onclose = null;
+        channel.onmessage = null;
+        channel.onerror = null;
+        channel.close();
+      } catch (error) {
+        window.logger.warnMessage(`[RTC Host]: Unable to close a data channel for conversation ${conv_id} (${error.message}).`);
+      }
+    }
+    try {
+      conn.rtcpc?.close();
+    } catch (error) {
+      window.logger.warnMessage(`[RTC Host]: Unable to close a peer connection for conversation ${conv_id} (${error.message}).`);
+    }
+  }
+  delete conv_table[conv_id];
+  window.logger.logMessage(`[RTC Host]: Closed conversation ${conv_id}.`);
+  return { closed: true };
+}
+
 window.rtchost.onBstrapConvRequest(async () => {
   return await bstrapConv();
 });
@@ -1283,4 +1334,8 @@ window.rtchost.onFileInviteAcceptRequest(async (transfer_id) => {
 
 window.rtchost.onFileInviteDeclineRequest(async (transfer_id) => {
   return declineFileInvite(transfer_id);
+});
+
+window.rtchost.onCloseConversationRequest(async (conv_id) => {
+  return await closeConversation(conv_id);
 });

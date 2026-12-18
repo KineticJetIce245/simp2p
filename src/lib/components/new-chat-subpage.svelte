@@ -12,6 +12,7 @@
   import { browser } from "$app/environment";
 
   export let ready = () => {};
+  export let onConversation = () => {};
 
   // Single source of truth for the ESTAC handshake UI.
   // OFFER_READY / ANSWER_READY represent the same "file is ready to drag" step
@@ -96,6 +97,9 @@
             : "Estac file received successfully.";
 
   function resetStates() {
+    if (conversation_id !== null && !isValidConversation) {
+      notifyConversationState("disconnected", conversation_id);
+    }
     clearTimeout(dropRecoveryTimer);
     dropRecoveryTimer = null;
     clearTimeout(awaitingChatTimer);
@@ -109,6 +113,17 @@
     handshakeAwaitingChat = false;
     chatReadySignal = false;
     readySent = false;
+  }
+
+  function notifyConversationState(state, convId = conversation_id) {
+    if (convId === null || convId === undefined) return;
+    try {
+      onConversation({ conv_id: convId, title: title.trim(), state });
+    } catch (error) {
+      window.logger.warnMessage(
+        `[New Chat Subpage]: Failed to notify conversation state: ${error.message}`,
+      );
+    }
   }
 
   function maybeEnterChat() {
@@ -186,6 +201,7 @@
       conversation_id = result.conv_id;
       estac_path = result.estac_path;
       phase = Phase.OFFER_READY;
+      notifyConversationState("connecting");
     } catch (error) {
       window.logger.logMessage(
         `[New Chat Subpage]: Error during SDP generation: (${error.message}).`,
@@ -220,6 +236,7 @@
       );
       estac_path = result.estac_path;
       phase = Phase.ANSWER_READY;
+      notifyConversationState("connecting");
       handshakeAwaitingChat = true;
       maybeEnterChat();
     } catch (error) {
@@ -364,6 +381,7 @@
         window.logger.logMessage(
           `[New Chat Subpage]: Cleaning up invalid conversation ID: ${conversation_id}`,
         );
+        notifyConversationState("disconnected", conversation_id);
       }
     }
   });
