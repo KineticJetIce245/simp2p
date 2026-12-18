@@ -8,6 +8,10 @@ node_modules
 /.svelte-kit
 /build
 /compiled
+/.local
+/AGENTS.md
+/M1-PLAN.md
+/M1-REPORT.md
 
 # OS
 .DS_Store

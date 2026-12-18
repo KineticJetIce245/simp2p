@@ -44,12 +44,15 @@ const ICESERVERURLS = [
 let conv_table = {}; // Stores active conversations
 
 const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
-const FILE_CHUNK_SIZE = 64 * 1024;
-const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 GiB
-const FILE_BUFFER_HIGH_WATER = 1024 * 1024;
+const FILE_CHUNK_SIZE = 256 * 1024;
+const MAX_FILE_SIZE = 64 * 1024 * 1024 * 1024; // 64 GiB
+const FILE_BUFFER_HIGH_WATER = 8 * 1024 * 1024;
+const FILE_BUFFER_LOW_WATER = 2 * 1024 * 1024;
+const PROGRESS_THROTTLE_MS = 100;
 const CHANNEL_OPEN_TIMEOUT_MS = 15 * 1000;
 const CONNECTION_TIMEOUT_MS = 15 * 1000;
 const FILE_FINISH_TIMEOUT_MS = 5 * 60 * 1000;
+const ICE_GATHER_TIMEOUT_MS = 1500;
 const TRANSFER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const fileChannelStates = new Map(); // conv_id -> active file channel state
@@ -181,6 +184,17 @@ function emitFileEvent(state, direction, transferState, transfer, extra = {}) {
   });
 }
 
+function emitProgressThrottled(state, direction, transferState, transfer) {
+  const now = Date.now();
+  const transferred = transfer.sent ?? transfer.written ?? 0;
+  const last = transfer.lastProgressAt ?? 0;
+  if (transferred < transfer.size && now - last < PROGRESS_THROTTLE_MS) {
+    return;
+  }
+  transfer.lastProgressAt = now;
+  emitFileEvent(state, direction, transferState, transfer);
+}
+
 /**
  * Build a log-safe summary of an ESTAC conversation payload.
  * Never logs raw SDP or ICE candidate bodies, which can contain peer
@@ -255,6 +269,7 @@ function setupNewChatChannel(channel, conv_id) {
 function setupNewFileChannel(channel, conv_id) {
   window.logger.logMessage(`[RTC Host]: Setting up new file RTC Channel for connection ID ${conv_id}.`);
   channel.binaryType = "arraybuffer";
+  channel.bufferedAmountLowThreshold = FILE_BUFFER_LOW_WATER;
   const state = { conv_id, channel, outgoing: null, incoming: null, closed: false };
   fileChannelStates.set(conv_id, state);
   channel.onopen = () => {
@@ -284,6 +299,9 @@ function setupNewFileChannel(channel, conv_id) {
 function failOutgoing(state, outgoing, message, eventState = "failed") {
   if (!outgoing || outgoing.settled) return;
   outgoing.settled = true;
+  if (outgoing.wakeDrain) {
+    outgoing.wakeDrain(new Error(message));
+  }
   clearOutgoingTimers(outgoing);
   activeOutgoingTransfers.delete(outgoing.id);
   if (state.outgoing === outgoing) state.outgoing = null;
@@ -306,6 +324,9 @@ function clearOutgoingTimers(outgoing) {
 function completeOutgoing(state, outgoing) {
   if (!outgoing || outgoing.settled) return;
   outgoing.settled = true;
+  if (outgoing.wakeDrain) {
+    outgoing.wakeDrain(new Error("File transfer is no longer active."));
+  }
   clearOutgoingTimers(outgoing);
   activeOutgoingTransfers.delete(outgoing.id);
   if (state.outgoing === outgoing) state.outgoing = null;
@@ -558,7 +579,7 @@ function handleIncomingChunk(state, data) {
       await window.incomingFiles.write(incoming.sessionId, data);
       if (incoming.aborted || incoming.settled) return;
       incoming.written += len;
-      emitFileEvent(state, "receive", "receiving", incoming);
+      emitProgressThrottled(state, "receive", "receiving", incoming);
     })
     .catch((error) => {
       return failIncoming(
@@ -579,6 +600,14 @@ async function handleFileEnd(state, msg) {
   incoming.ending = true;
   await incoming.writeChain;
   if (incoming.aborted || incoming.settled) return;
+  const expectedSha256 =
+    typeof msg.sha256 === "string" && /^[0-9a-f]{64}$/i.test(msg.sha256)
+      ? msg.sha256.toLowerCase()
+      : null;
+  if (!expectedSha256) {
+    await failIncoming(state, incoming, "Invalid file checksum.", "failed", true);
+    return;
+  }
   if (incoming.received !== incoming.size || incoming.written !== incoming.size) {
     await failIncoming(
       state,
@@ -590,7 +619,7 @@ async function handleFileEnd(state, msg) {
     return;
   }
   try {
-    const result = await window.incomingFiles.finish(incoming.sessionId);
+    const result = await window.incomingFiles.finish(incoming.sessionId, expectedSha256);
     if (incoming.aborted || incoming.settled) return;
     incoming.settled = true;
     activeIncomingTransfers.delete(incoming.id);
@@ -598,6 +627,7 @@ async function handleFileEnd(state, msg) {
     emitFileEvent(state, "receive", "completed", incoming, {
       path: result.path,
       transferred: result.size,
+      sha256: result.sha256,
     });
     try {
       sendFileControl(state, { type: "file-done", id: incoming.id });
@@ -797,16 +827,7 @@ async function sendFileChunk(transfer_id, chunk) {
     throw new Error("File chunk exceeds the declared file size.");
   }
 
-  const deadline = Date.now() + FILE_FINISH_TIMEOUT_MS;
-  while (state.channel.readyState === "open" && state.channel.bufferedAmount > FILE_BUFFER_HIGH_WATER) {
-    if (outgoing.settled || state.outgoing !== outgoing) {
-      throw new Error("File transfer is no longer active.");
-    }
-    if (Date.now() >= deadline) {
-      throw new Error("Timed out waiting for the file data channel to drain.");
-    }
-    await sleep(20);
-  }
+  await waitForFileBufferDrain(state, outgoing);
   if (outgoing.settled || state.outgoing !== outgoing || state.channel.readyState !== "open") {
     throw new Error("File transfer is no longer active.");
   }
@@ -815,13 +836,50 @@ async function sendFileChunk(transfer_id, chunk) {
   const payload = bytes.slice().buffer;
   state.channel.send(payload);
   outgoing.sent += bytes.byteLength;
-  emitFileEvent(state, "send", "sending", outgoing);
+  emitProgressThrottled(state, "send", "sending", outgoing);
   return { transferred: outgoing.sent, total: outgoing.size };
 }
 
-async function endFileSend(transfer_id) {
+function waitForFileBufferDrain(state, outgoing) {
+  const channel = state.channel;
+  if (channel.readyState !== "open" || channel.bufferedAmount <= FILE_BUFFER_HIGH_WATER) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer);
+      channel.removeEventListener("bufferedamountlow", onLow);
+      channel.removeEventListener("close", onClose);
+      if (outgoing.wakeDrain === wake) outgoing.wakeDrain = null;
+    };
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve();
+    };
+    const onLow = () => finish();
+    const onClose = () => finish(new Error("File data channel closed."));
+    const wake = (error) => finish(error ?? new Error("File transfer is no longer active."));
+    outgoing.wakeDrain = wake;
+    channel.addEventListener("bufferedamountlow", onLow);
+    channel.addEventListener("close", onClose);
+    timer = setTimeout(
+      () => finish(new Error("Timed out waiting for the file data channel to drain.")),
+      FILE_FINISH_TIMEOUT_MS,
+    );
+  });
+}
+
+async function endFileSend(transfer_id, sha256) {
   if (!isValidTransferId(transfer_id)) {
     throw new Error("Invalid file transfer id.");
+  }
+  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(sha256)) {
+    throw new Error("Invalid file checksum.");
   }
   const outgoing = activeOutgoingTransfers.get(transfer_id);
   if (!outgoing) {
@@ -850,7 +908,7 @@ async function endFileSend(transfer_id) {
   }, FILE_FINISH_TIMEOUT_MS);
 
   try {
-    sendFileControl(state, { type: "file-end", id: transfer_id });
+    sendFileControl(state, { type: "file-end", id: transfer_id, sha256: sha256.toLowerCase() });
   } catch (error) {
     failOutgoing(state, outgoing, error.message, "failed");
   }
@@ -1071,7 +1129,7 @@ async function genOfferSdpAndIce(conv_id, conn_name, channels) {
   await conn.setLocalDescription(await conn.createOffer());
 
   try {
-    await gatherIces(100, conn, candidates);
+  await gatherIces(ICE_GATHER_TIMEOUT_MS, conn, candidates);
   } catch (error) {
     window.logger.errorMessage(`[RTC Host]: ICE candidate gathering error (${error}).`);
     throw new Error(error);
@@ -1137,7 +1195,7 @@ async function genAnswerSdpAndIce(offer) {
     const answer = await conn.createAnswer();
     await conn.setLocalDescription(answer);
     try {
-      await gatherIces(100, conn, candidates);
+      await gatherIces(ICE_GATHER_TIMEOUT_MS, conn, candidates);
     } catch (error) {
       window.logger.errorMessage(`[RTC Host]: ICE candidate gathering error (${error}) for ${newConn}`);
       throw new Error(error);
@@ -1320,8 +1378,8 @@ window.rtchost.onFileSendChunkRequest(async (transfer_id, chunk) => {
   return await sendFileChunk(transfer_id, chunk);
 });
 
-window.rtchost.onFileSendEndRequest(async (transfer_id) => {
-  return await endFileSend(transfer_id);
+window.rtchost.onFileSendEndRequest(async (transfer_id, sha256) => {
+  return await endFileSend(transfer_id, sha256);
 });
 
 window.rtchost.onFileSendCancelRequest(async (transfer_id) => {

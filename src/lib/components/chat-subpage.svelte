@@ -22,6 +22,24 @@
     return `${scaled.toFixed(scaled >= 10 ? 1 : 2)} ${units[unitIndex]}`;
   }
 
+  function formatDuration(seconds) {
+    const value = Math.max(0, Math.ceil(seconds));
+    if (value < 60) return `${value}s`;
+    const minutes = Math.floor(value / 60);
+    const rest = value % 60;
+    return `${minutes}m ${rest}s`;
+  }
+
+  function progressRateText(msg) {
+    if (!Number.isFinite(msg.speed) || msg.speed <= 0) return "";
+    const rate = `${formatBytes(msg.speed)}/s`;
+    const remaining = Math.max(0, (msg.total ?? 0) - (msg.transferred ?? 0));
+    if (remaining > 0) {
+      return ` · ${rate}, ETA ${formatDuration(remaining / msg.speed)}`;
+    }
+    return ` · ${rate}`;
+  }
+
   function fileStateText(msg) {
     const total = Number.isFinite(msg.total) ? Math.max(0, msg.total) : 0;
     const transferred = Number.isFinite(msg.transferred) ? Math.max(0, msg.transferred) : 0;
@@ -36,9 +54,9 @@
       case "accepted":
         return "Accepted - preparing to send...";
       case "sending":
-        return `Sending... ${pct}% (${formatBytes(transferred)} / ${formatBytes(total)})`;
+        return `Sending... ${pct}% (${formatBytes(transferred)} / ${formatBytes(total)})${progressRateText(msg)}`;
       case "receiving":
-        return `Receiving... ${pct}% (${formatBytes(transferred)} / ${formatBytes(total)})`;
+        return `Receiving... ${pct}% (${formatBytes(transferred)} / ${formatBytes(total)})${progressRateText(msg)}`;
       case "completed":
         return msg.direction === "receive"
           ? msg.path

@@ -94,7 +94,8 @@ contextBridge.exposeInMainWorld("rtchost", {
 contextBridge.exposeInMainWorld("incomingFiles", {
   open: (meta) => ipcRenderer.invoke("file-incoming-open", meta),
   write: (session_id, chunk) => ipcRenderer.invoke("file-incoming-write", session_id, chunk),
-  finish: (session_id) => ipcRenderer.invoke("file-incoming-finish", session_id),
+  finish: (session_id, sha256) =>
+    ipcRenderer.invoke("file-incoming-finish", session_id, sha256),
   abort: (session_id) => ipcRenderer.invoke("file-incoming-abort", session_id),
 });
 

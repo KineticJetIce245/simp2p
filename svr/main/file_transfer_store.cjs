@@ -1,10 +1,10 @@
 const fs = require("fs/promises");
 const path = require("path");
-const { randomUUID } = require("crypto");
+const { createHash, randomUUID } = require("crypto");
 
-// Files are streamed in 64 KiB chunks over the RTC file data channel.
-const MAX_FILE_CHUNK_SIZE = 64 * 1024;
-const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 GiB
+// Files are streamed in 256 KiB chunks over the RTC file data channel.
+const MAX_FILE_CHUNK_SIZE = 256 * 1024;
+const MAX_FILE_SIZE = 64 * 1024 * 1024 * 1024; // 64 GiB
 
 const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
@@ -73,12 +73,23 @@ function toBytes(chunk) {
   throw new Error("File chunk must be binary data.");
 }
 
+async function defaultGetAvailableBytes(directory) {
+  const stats = await fs.statfs(directory);
+  return stats.bavail * stats.bsize;
+}
+
 /**
  * Stores incoming files in the main process. Each transfer writes to a unique
  * temp file beside the user-selected destination and is renamed only after the
  * complete file has been received and flushed.
  */
-function createIncomingFileStore({ dialog, getDownloadsPath, getParentWindow = () => null, onLog = () => {} }) {
+function createIncomingFileStore({
+  dialog,
+  getDownloadsPath,
+  getParentWindow = () => null,
+  getAvailableBytes = defaultGetAvailableBytes,
+  onLog = () => {},
+}) {
   if (!dialog || typeof dialog.showSaveDialog !== "function") {
     throw new Error("A dialog implementation is required.");
   }
@@ -107,6 +118,15 @@ function createIncomingFileStore({ dialog, getDownloadsPath, getParentWindow = (
     }
 
     const finalPath = path.resolve(result.filePath);
+    let availableBytes = null;
+    try {
+      availableBytes = await getAvailableBytes(path.dirname(finalPath));
+    } catch (error) {
+      onLog(`Unable to check free disk space: ${error.code ?? "unknown error"}`);
+    }
+    if (Number.isFinite(availableBytes) && availableBytes < size) {
+      throw new Error("Not enough free disk space at the destination.");
+    }
     const tempPath = `${finalPath}.part-${randomUUID()}`;
     let handle;
     try {
@@ -125,6 +145,7 @@ function createIncomingFileStore({ dialog, getDownloadsPath, getParentWindow = (
       written: 0,
       closed: false,
       queue: Promise.resolve(),
+      hash: createHash("sha256"),
     });
     return { accepted: true, session_id: sessionId };
   }
@@ -166,6 +187,7 @@ function createIncomingFileStore({ dialog, getDownloadsPath, getParentWindow = (
         consumed += bytesWritten;
       }
       session.written += buffer.length;
+      session.hash.update(buffer);
       return session.written;
     });
     session.queue = task.then(
@@ -175,7 +197,13 @@ function createIncomingFileStore({ dialog, getDownloadsPath, getParentWindow = (
     return await task;
   }
 
-  async function finishIncoming(sessionId) {
+  async function finishIncoming(sessionId, expectedSha256) {
+    if (
+      typeof expectedSha256 !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(expectedSha256)
+    ) {
+      throw new Error("Invalid file checksum.");
+    }
     const session = sessions.get(sessionId);
     if (!session) {
       throw new Error("Transfer session not found.");
@@ -189,9 +217,21 @@ function createIncomingFileStore({ dialog, getDownloadsPath, getParentWindow = (
     }
     await session.handle.close();
     session.closed = true;
+    const actualSha256 = session.hash.digest("hex");
+    if (actualSha256 !== expectedSha256.toLowerCase()) {
+      sessions.delete(sessionId);
+      try {
+        await fs.unlink(session.tempPath);
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          onLog(`Unable to remove a checksum-mismatched received file: ${error.code ?? "unknown error"}`);
+        }
+      }
+      throw new Error("File checksum mismatch.");
+    }
     await fs.rename(session.tempPath, session.finalPath);
     sessions.delete(sessionId);
-    return { path: session.finalPath, size: session.written };
+    return { path: session.finalPath, size: session.written, sha256: actualSha256 };
   }
 
   async function abortIncoming(sessionId) {

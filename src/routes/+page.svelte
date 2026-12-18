@@ -12,7 +12,7 @@
     conversation_name: "New Chat",
     conversation_id: null,
   };
-  const FILE_CHUNK_SIZE = 64 * 1024;
+  const FILE_CHUNK_SIZE = 256 * 1024;
 
   let clinfo = structuredClone(new_chat_load_info);
 
@@ -124,23 +124,35 @@
     if (!conversation) return;
     const transferId = payload.transfer_id;
     const isActive = clinfo.loaded && clinfo.conversation_id === convId;
-    const alreadyExists = conversation.history.some(
+    const previous = conversation.history.find(
       (msg) => msg.kind === "file" && msg.transfer_id === transferId,
     );
+    const alreadyExists = Boolean(previous);
+    const state = typeof payload.state === "string" ? payload.state : "unknown";
     const isNewInvite =
       !alreadyExists && payload.direction === "receive" && payload.state === "invited";
+    const now = Date.now();
+    const transferred = Number.isFinite(payload.transferred) ? Math.max(0, payload.transferred) : 0;
+    let speed = 0;
+    if (previous && (state === "sending" || state === "receiving")) {
+      const dt = (now - (previous.progressAt ?? now)) / 1000;
+      const delta = transferred - (previous.transferred ?? 0);
+      speed = dt >= 0.05 ? Math.max(0, delta / dt) : (previous.speed ?? 0);
+    }
     const patch = {
       kind: "file",
       transfer_id: transferId,
       direction: payload.direction === "receive" ? "receive" : "send",
-      state: typeof payload.state === "string" ? payload.state : "unknown",
+      state,
       name: typeof payload.name === "string" && payload.name.length > 0 ? payload.name : "file",
       total: Number.isFinite(payload.total) ? Math.max(0, payload.total) : 0,
-      transferred: Number.isFinite(payload.transferred) ? Math.max(0, payload.transferred) : 0,
+      transferred,
+      speed,
+      progressAt: now,
       error: typeof payload.error === "string" ? payload.error : "",
       path: typeof payload.path === "string" ? payload.path : "",
       isLocal: payload.direction !== "receive",
-      time: formatMessageTime(Date.now()),
+      time: formatMessageTime(now),
     };
     let updatedHistory = null;
     const next = conversations.map((conv) => {
@@ -388,15 +400,7 @@
     fileInput.click();
   }
 
-  async function handleFileSelected(event) {
-    const input = event.currentTarget;
-    const file = input.files && input.files[0] ? input.files[0] : null;
-    input.value = "";
-    if (!file || sendingFile) return;
-    const convId = clinfo.conversation_id;
-    if (!Number.isSafeInteger(convId) || !chatConnected) return;
-
-    sendingFile = true;
+  async function sendOneFile(convId, file) {
     let transferId = null;
     try {
       const started = await window.rtchost.beginFileSend(convId, {
@@ -418,7 +422,7 @@
       }
       await window.rtchost.endFileSend(transferId);
     } catch (error) {
-      window.logger.logMessage(`[Main Page]: File transfer error: ${error.message}`);
+      window.logger.logMessage(`[Main Page]: Queued file transfer error: ${error.message}`);
       if (transferId !== null) {
         try {
           await window.rtchost.cancelFileSend(transferId);
@@ -431,6 +435,27 @@
         activeOutgoingTransferId = null;
         activeOutgoingTransferConvId = null;
       }
+    }
+  }
+
+  async function handleFileSelected(event) {
+    const input = event.currentTarget;
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = "";
+    if (files.length === 0 || sendingFile) return;
+    const convId = clinfo.conversation_id;
+    if (!Number.isSafeInteger(convId) || !chatConnected) return;
+
+    sendingFile = true;
+    try {
+      for (const file of files) {
+        const conv = findConversation(convId);
+        if (!conv || conv.state !== "connected") {
+          break;
+        }
+        await sendOneFile(convId, file);
+      }
+    } finally {
       sendingFile = false;
     }
   }
@@ -554,6 +579,7 @@
         </div>
         <input
           type="file"
+          multiple
           bind:this={fileInput}
           onchange={handleFileSelected}
           style="display:none"

@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog } = require("electron");
 const { logToFile } = require("./svr/main/logger.cjs");
 const { createEstacFile, clearEstacFiles, receiveEstacBuffer, receiveEstacUrl, encodeData, decodeData } = require("./svr/main/estac_file_ops.cjs");
 const { createIncomingFileStore, MAX_FILE_CHUNK_SIZE, MAX_FILE_SIZE } = require("./svr/main/file_transfer_store.cjs");
-const { randomUUID } = require("crypto");
+const { createHash, randomUUID } = require("crypto");
 const path = require("path");
 
 // Dev-only helpers (hot reload, devtools) must never run in a production build.
@@ -18,6 +18,7 @@ const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
 
 let rtc_host = null;
 let mainWindow = null;
+const sendFileHashes = new Map(); // transfer_id -> incremental SHA-256 while chunks pass through
 
 const incomingFiles = createIncomingFileStore({
   dialog,
@@ -132,6 +133,7 @@ function createMainWindow() {
 
   win.on("closed", () => {
     trustedWebContents.delete(win.webContents);
+    sendFileHashes.clear();
     if (mainWindow === win) {
       mainWindow = null;
     }
@@ -302,7 +304,16 @@ ipcMain.handle("rtchost-file-send-begin", async (event, conv_id, meta) => {
   assertTrustedSender(event);
   assertSafeConvId(conv_id);
   const safeMeta = assertFileMetadata(meta);
-  return proxyToRtcHostWithTimeout(FILE_IPC_TIMEOUT_MS, "rtchost-on-file-send-begin-request", conv_id, safeMeta);
+  const result = await proxyToRtcHostWithTimeout(
+    FILE_IPC_TIMEOUT_MS,
+    "rtchost-on-file-send-begin-request",
+    conv_id,
+    safeMeta,
+  );
+  if (result && typeof result.transfer_id === "string") {
+    sendFileHashes.set(result.transfer_id, createHash("sha256"));
+  }
+  return result;
 });
 
 ipcMain.handle("rtchost-file-send-chunk", async (event, transfer_id, chunk) => {
@@ -312,18 +323,31 @@ ipcMain.handle("rtchost-file-send-chunk", async (event, transfer_id, chunk) => {
   if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_FILE_CHUNK_SIZE) {
     throw new Error("Invalid file chunk.");
   }
+  const hash = sendFileHashes.get(transfer_id);
+  if (hash) {
+    hash.update(bytes);
+  }
   return proxyToRtcHost("rtchost-on-file-send-chunk-request", transfer_id, chunk);
 });
 
 ipcMain.handle("rtchost-file-send-end", async (event, transfer_id) => {
   assertTrustedSender(event);
   assertTransferId(transfer_id);
-  return proxyToRtcHostWithTimeout(FILE_IPC_TIMEOUT_MS, "rtchost-on-file-send-end-request", transfer_id);
+  const hash = sendFileHashes.get(transfer_id) ?? createHash("sha256");
+  sendFileHashes.delete(transfer_id);
+  const sha256 = hash.digest("hex");
+  return proxyToRtcHostWithTimeout(
+    FILE_IPC_TIMEOUT_MS,
+    "rtchost-on-file-send-end-request",
+    transfer_id,
+    sha256,
+  );
 });
 
 ipcMain.handle("rtchost-file-send-cancel", async (event, transfer_id) => {
   assertTrustedSender(event);
   assertTransferId(transfer_id);
+  sendFileHashes.delete(transfer_id);
   return proxyToRtcHost("rtchost-on-file-send-cancel-request", transfer_id);
 });
 
@@ -387,9 +411,9 @@ ipcMain.handle("file-incoming-write", async (event, session_id, chunk) => {
   return await incomingFiles.writeChunk(session_id, chunk);
 });
 
-ipcMain.handle("file-incoming-finish", async (event, session_id) => {
+ipcMain.handle("file-incoming-finish", async (event, session_id, expected_sha256) => {
   assertTrustedSender(event, true);
-  return await incomingFiles.finishIncoming(session_id);
+  return await incomingFiles.finishIncoming(session_id, expected_sha256);
 });
 
 ipcMain.handle("file-incoming-abort", async (event, session_id) => {
