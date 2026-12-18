@@ -49,10 +49,10 @@ const MAX_FILE_SIZE = 64 * 1024 * 1024 * 1024; // 64 GiB
 const FILE_BUFFER_HIGH_WATER = 8 * 1024 * 1024;
 const FILE_BUFFER_LOW_WATER = 2 * 1024 * 1024;
 const PROGRESS_THROTTLE_MS = 100;
-const CHANNEL_OPEN_TIMEOUT_MS = 15 * 1000;
-const CONNECTION_TIMEOUT_MS = 15 * 1000;
+const CHANNEL_OPEN_TIMEOUT_MS = 45 * 1000;
+const CONNECTION_TIMEOUT_MS = 45 * 1000;
 const FILE_FINISH_TIMEOUT_MS = 5 * 60 * 1000;
-const ICE_GATHER_TIMEOUT_MS = 1500;
+const ICE_GATHER_TIMEOUT_MS = 3000;
 const TRANSFER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const fileChannelLanes = new Map(); // conv_id -> active file channel lane states

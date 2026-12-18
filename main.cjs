@@ -13,7 +13,7 @@ if (process.env.VITE_DEV) {
   });
 }
 
-const RTC_HOST_REPLY_TIMEOUT_MS = 60 * 1000;
+const RTC_HOST_REPLY_TIMEOUT_MS = 90 * 1000;
 const FILE_IPC_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
 const dragIconPath = app.isPackaged

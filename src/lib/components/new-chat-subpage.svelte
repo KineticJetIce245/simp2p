@@ -46,7 +46,7 @@
   let readySent = false;
   let awaitingChatTimer = null;
   let offRtcEvents = null;
-  const HANDSHAKE_READY_TIMEOUT_MS = 20 * 1000;
+  const HANDSHAKE_READY_TIMEOUT_MS = 60 * 1000;
 
   // While a rejected drop is being shown, the generation panel keeps showing
   // whichever state the user was in before the drop.
