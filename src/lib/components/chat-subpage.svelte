@@ -28,17 +28,17 @@
 <div class="message-holder">
   {#each messages as msg (msg)}
     <div
-      class="message {msg.isloacal === true
+      class="message {msg.isLocal === true
         ? 'local-message'
         : 'remote-message'}"
     >
       <div
-        class="message-info {msg.isloacal === true
+        class="message-info {msg.isLocal === true
           ? 'local-message'
           : 'remote-message'}"
       >
         <div>
-          <b>{msg.isloacal === true ? "Local" : "Remote"}</b>: {msg.time}
+          <b>{msg.isLocal === true ? "Local" : "Remote"}</b>: {msg.time}
         </div>
       </div>
       {msg.text}

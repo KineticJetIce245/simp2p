@@ -8,268 +8,296 @@
   import IconOpenfile from "$lib/assets/icons/icon_openfile.svelte";
   import IconBlock from "$lib/assets/icons/icon_block.svelte";
   import IconCheck from "$lib/assets/icons/icon_check.svelte";
-  import { tick } from "svelte";
-  import { onMount } from "svelte";
   import { onDestroy } from "svelte";
   import { browser } from "$app/environment";
 
   export let ready = () => {};
 
-  let gen_sdp_state = "gen-sdp-enabled";
-  let drop_sdp_state = "drop-sdp-enabled";
+  // Single source of truth for the ESTAC handshake UI.
+  // OFFER_READY / ANSWER_READY represent the same "file is ready to drag" step
+  // for the caller (offer) and the callee (answer) respectively.
+  const Phase = Object.freeze({
+    IDLE: "idle",
+    GENERATING_OFFER: "generating-offer",
+    OFFER_READY: "offer-ready",
+    GENERATING_ANSWER: "generating-answer",
+    ANSWER_READY: "answer-ready",
+    READING_DROP: "reading-drop",
+    VALIDATING_ANSWER: "validating-answer",
+    CONNECTED: "connected",
+    DROP_INVALID: "drop-invalid",
+  });
+
+  let phase = Phase.IDLE;
+  let dropInvalidFallback = Phase.IDLE;
+  let dropRecoveryTimer = null;
+  let isDragOver = false;
+  let title = "";
   let conversation_id = null;
+  let estac_path = "";
   let isValidConversation = false;
 
+  // While a rejected drop is being shown, the generation panel keeps showing
+  // whichever state the user was in before the drop.
+  $: panelPhase = phase === Phase.DROP_INVALID ? dropInvalidFallback : phase;
+  $: dragFilePath =
+    panelPhase === Phase.OFFER_READY || panelPhase === Phase.ANSWER_READY
+      ? estac_path
+      : null;
+  $: genClass =
+    panelPhase === Phase.OFFER_READY || panelPhase === Phase.ANSWER_READY
+      ? "gen-sdp-allow-drag"
+      : panelPhase === Phase.IDLE
+        ? "gen-sdp-enabled"
+        : "gen-sdp-disabled";
+  $: dropClass =
+    phase === Phase.DROP_INVALID
+      ? "drop-sdp-illegal-drop"
+      : phase === Phase.READING_DROP
+        ? "drop-sdp-dropping"
+        : phase === Phase.IDLE || phase === Phase.OFFER_READY
+          ? isDragOver
+            ? "drop-sdp-enabled-dragover"
+            : "drop-sdp-enabled"
+          : "drop-sdp-disabled";
+
+  $: genHelp =
+    panelPhase === Phase.IDLE
+      ? "Click here to generate Estac file."
+      : panelPhase === Phase.GENERATING_OFFER ||
+          panelPhase === Phase.GENERATING_ANSWER
+        ? "Estac file generation in progress."
+        : panelPhase === Phase.OFFER_READY || panelPhase === Phase.ANSWER_READY
+          ? "Drag and drop the Estac file"
+          : panelPhase === Phase.READING_DROP
+            ? "Reading dropped Estac file..."
+            : panelPhase === Phase.VALIDATING_ANSWER
+              ? "Establishing connection..."
+              : panelPhase === Phase.CONNECTED
+                ? "Conversation established."
+                : "Click here to generate Estac file.";
+  $: dropHelp =
+    phase === Phase.IDLE || phase === Phase.OFFER_READY
+      ? isDragOver
+        ? "Release to drop the Estac file here."
+        : "Drop the Estac file here to receive Estac file."
+      : phase === Phase.READING_DROP
+        ? "Receiving Estac file..."
+        : phase === Phase.DROP_INVALID
+          ? "Wrong or corrupted file dropped."
+          : phase === Phase.GENERATING_OFFER
+            ? "Waiting for Estac file generation..."
+            : "Estac file received successfully.";
+
   function resetStates() {
-    gen_sdp_state = "gen-sdp-enabled";
-    drop_sdp_state = "drop-sdp-enabled";
+    clearTimeout(dropRecoveryTimer);
+    dropRecoveryTimer = null;
+    phase = Phase.IDLE;
+    dropInvalidFallback = Phase.IDLE;
+    isDragOver = false;
     conversation_id = null;
+    estac_path = "";
     isValidConversation = false;
   }
 
+  function markDropInvalid(fallbackPhase) {
+    clearTimeout(dropRecoveryTimer);
+    dropInvalidFallback = fallbackPhase;
+    isDragOver = false;
+    phase = Phase.DROP_INVALID;
+    dropRecoveryTimer = setTimeout(() => {
+      dropRecoveryTimer = null;
+      if (phase === Phase.DROP_INVALID) {
+        phase = dropInvalidFallback;
+      }
+    }, 1000);
+  }
+
   async function genSDPOnClick() {
-    switch (gen_sdp_state) {
-      case "gen-sdp-enabled": {
-        gen_sdp_state = "gen-sdp-disabled"; // disable generation
-        await tick();
-        window.logger.logMessage("[New Chat Subpage]: Generating SDP...");
-        try {
-          const result = await window.rtchost.bstrapConv();
-          window.logger.logMessage(
-            `[New Chat Subpage]: SDP generated successfully at: ${result.estac_path}.`,
-          );
-          conversation_id = result.conv_id;
-          gen_sdp_state = "gen-sdp-allow-drag";
-          await tick();
-          setDragComp(result.estac_path, gen_sdp_state);
-        } catch (error) {
-          window.logger.logMessage(
-            `[New Chat Subpage]: Error during SDP generation: (${error.message}).`,
-          );
-          alert(`Failed to generate the Estac file, reason: ${error.message}`);
-          resetStates();
-          return;
-        }
-        break;
-      }
-      case "gen-sdp-disabled": {
-        window.logger.warnMessage(
-          "[New Chat Subpage]: Generation of SDP is already disabled.",
-        );
-        break;
-      }
-      case "gen-sdp-allow-drag": {
-        break;
-      }
-      default:
-        window.logger.warnMessage(
-          "[New Chat Subpage]: Unknown SDP generation state.",
-        );
-        return;
+    if (phase === Phase.GENERATING_OFFER || phase === Phase.GENERATING_ANSWER) {
+      window.logger.warnMessage(
+        "[New Chat Subpage]: Generation of SDP is already disabled.",
+      );
+      return;
+    }
+    if (phase !== Phase.IDLE) {
+      return;
+    }
+
+    phase = Phase.GENERATING_OFFER; // also guards against re-entry
+    window.logger.logMessage("[New Chat Subpage]: Generating SDP...");
+    try {
+      const result = await window.rtchost.bstrapConv();
+      window.logger.logMessage(
+        `[New Chat Subpage]: SDP generated successfully at: ${result.estac_path}.`,
+      );
+      conversation_id = result.conv_id;
+      estac_path = result.estac_path;
+      phase = Phase.OFFER_READY;
+    } catch (error) {
+      window.logger.logMessage(
+        `[New Chat Subpage]: Error during SDP generation: (${error.message}).`,
+      );
+      alert(`Failed to generate the Estac file, reason: ${error.message}`);
+      resetStates();
     }
   }
 
-  function setDragComp(file_path, class_name) {
-    const dragItem = document.getElementsByClassName(class_name)[0];
+  function onDragStart(event) {
+    event.preventDefault();
+    if (!dragFilePath) {
+      return;
+    }
     window.logger.logMessage(
-      "[New Chat Subpage]: Setting drag-and-drop for file: " + file_path,
+      "[New Chat Subpage]: Setting drag-and-drop for file: " + dragFilePath,
     );
-    dragItem.setAttribute("draggable", "true");
-    dragItem.addEventListener("dragstart", (event) => {
-      event.preventDefault();
-      window.estac.dragStart(file_path);
-    });
+    window.estac.dragStart(dragFilePath);
   }
 
-  async function genSDPOnDrop(conversation_info) {
-    gen_sdp_state = "gen-sdp-disabled"; // disable generation
-    await tick();
+  async function generateAnswer(conversation_info) {
+    conversation_id = conversation_info.conv_id;
+    phase = Phase.GENERATING_ANSWER;
     window.logger.logMessage(
       "[New Chat Subpage]: Generating SDP, this is the first time...",
     );
-    conversation_id = conversation_info.conv_id;
 
     try {
       const result = await window.rtchost.bstrapConvAnswer(conversation_info);
       window.logger.logMessage(
         `[New Chat Subpage]: SDP generated successfully at: ${result.estac_path}.`,
       );
-      gen_sdp_state = "gen-sdp-allow-drag";
-      await tick();
-      setDragComp(result.estac_path, gen_sdp_state);
+      estac_path = result.estac_path;
+      phase = Phase.ANSWER_READY;
     } catch (error) {
       window.logger.logMessage(
         `[New Chat Subpage]: Error during SDP generation on drop: ${error.message}`,
       );
       alert(`Failed to generate the Estac file, reason: ${error.message}`);
       resetStates();
-      return;
     }
   }
 
-  async function genValideConversation(conversation_info) {
+  async function validateConversation(conversation_info) {
     window.logger.logMessage(
       "[New Chat Subpage]: Checking validity of dropped conversation info...",
     );
-    if (conversation_id === conversation_info.conv_id) {
-      window.logger.logMessage(
-        "[New Chat Subpage]: Valid conversation info received.",
-      );
-      try {
-        await window.rtchost.loadSdpAndIces(conversation_info);
-      } catch (error) {
-        window.logger.logMessage(
-          `[New Chat Subpage]: Error loading SDP and ICEs: ${error.message}`,
-        );
-        alert(`Failed to load the Estac file, reason: ${error.message}`);
-        resetStates();
-        return;
-      }
-      // At here, the connection should be established
-      try {
-        await window.rtchost.newConnection(conversation_id, "chat");
-      } catch (error) {
-        window.logger.logMessage(
-          `[New Chat Subpage]: Error establishing new connection: ${error.message}`,
-        );
-        alert(`Failed to establish the connection, reason: ${error.message}`);
-        resetStates();
-        return;
-      }
-      isValidConversation = true;
-    } else {
+    if (conversation_id !== conversation_info.conv_id) {
       window.logger.logMessage(
         "[New Chat Subpage]: Invalid conversation info received.",
       );
       // Regenerate conversation
-      genSDPOnDrop(conversation_info);
+      await generateAnswer(conversation_info);
+      return;
+    }
+
+    window.logger.logMessage(
+      "[New Chat Subpage]: Valid conversation info received.",
+    );
+    phase = Phase.VALIDATING_ANSWER;
+    try {
+      await window.rtchost.loadSdpAndIces(conversation_info);
+    } catch (error) {
+      window.logger.logMessage(
+        `[New Chat Subpage]: Error loading SDP and ICEs: ${error.message}`,
+      );
+      alert(`Failed to load the Estac file, reason: ${error.message}`);
+      resetStates();
+      return;
+    }
+
+    // At here, the connection should be established
+    try {
+      await window.rtchost.newConnection(conversation_id, "chat");
+    } catch (error) {
+      window.logger.logMessage(
+        `[New Chat Subpage]: Error establishing new connection: ${error.message}`,
+      );
+      alert(`Failed to establish the connection, reason: ${error.message}`);
+      resetStates();
+      return;
+    }
+
+    isValidConversation = true;
+    phase = Phase.CONNECTED;
+    try {
+      ready({ conv_id: conversation_id, title: title.trim() });
+    } catch (error) {
+      window.logger.errorMessage(
+        `[New Chat Subpage]: Error entering conversation: ${error.message}`,
+      );
     }
   }
 
-  function setDropComp(class_name) {
-    const dropItem = document.getElementsByClassName(class_name)[0];
+  function isDropEnabled() {
+    return phase === Phase.IDLE || phase === Phase.OFFER_READY;
+  }
+
+  function onDragOver(event) {
+    event.preventDefault();
+    if (!isDropEnabled()) {
+      return;
+    }
+    isDragOver = true;
+  }
+
+  function onDragLeave(event) {
+    event.preventDefault();
+    if (!isDropEnabled()) {
+      return;
+    }
+    isDragOver = false;
+  }
+
+  async function onDrop(event) {
+    event.preventDefault();
+    if (!isDropEnabled()) {
+      return;
+    }
+
+    const dropPhase = phase; // IDLE = callee side, OFFER_READY = caller side
+    isDragOver = false;
+    phase = Phase.READING_DROP;
     window.logger.logMessage(
       "[New Chat Subpage]: Setting drop area for receiving SDP.",
     );
-
-    // Appearance change on dragover and dragleave
-    dropItem.addEventListener("dragover", async (event) => {
-      event.preventDefault();
-      if (
-        drop_sdp_state === "drop-sdp-disabled" ||
-        drop_sdp_state === "drop-sdp-illegal-drop"
-      ) {
-        return;
-      }
-      drop_sdp_state = "drop-sdp-enabled-dragover";
-      await tick();
-    });
-
-    // Appearance change on dragover and dragleave
-    dropItem.addEventListener("dragleave", async (event) => {
-      event.preventDefault();
-      if (
-        drop_sdp_state === "drop-sdp-disabled" ||
-        drop_sdp_state === "drop-sdp-illegal-drop"
-      ) {
-        return;
-      }
-      drop_sdp_state = "drop-sdp-enabled";
-      await tick();
-    });
-
-    dropItem.addEventListener("drop", async (event) => {
-      event.preventDefault();
-      if (
-        drop_sdp_state === "drop-sdp-disabled" ||
-        drop_sdp_state === "drop-sdp-illegal-drop"
-      ) {
-        return;
+    try {
+      let conversation_info = null;
+      if (event.dataTransfer.files.length > 0) {
+        const file = event.dataTransfer.files[0];
+        conversation_info = await window.estac.dropBuffer({
+          name: file.name,
+          data: await file.arrayBuffer(),
+        });
+      } else {
+        const url = event.dataTransfer.getData("text/uri-list");
+        conversation_info = await window.estac.dropUrl(url);
       }
 
-      drop_sdp_state = "drop-sdp-dropping";
-      await tick();
-      try {
-        let conversation_info = null;
-        if (event.dataTransfer.files.length > 0) {
-          const file = event.dataTransfer.files[0];
-          conversation_info = await window.estac.dropBuffer({
-            name: file.name,
-            data: await file.arrayBuffer(),
-          });
-        } else {
-          const url = event.dataTransfer.getData("text/uri-list");
-          conversation_info = await window.estac.dropUrl(url);
-        }
-
-        drop_sdp_state = "drop-sdp-disabled"; // Readable information obtained
-        await tick();
-        window.logger.logMessage(
-          `[New Chat Subpage]: SDP dropped successfully: ${conversation_info.conv_id}.`,
-        );
-
-        if (!conversation_info) {
-          throw new Error("No valide information obtained from dropped SDP.");
-        }
-
-        if (gen_sdp_state === "gen-sdp-enabled") {
-          // No generation, this is the callee side
-          genSDPOnDrop(conversation_info);
-        } else {
-          // Assume that this is the caller side
-          genValideConversation(conversation_info);
-        }
-      } catch (error) {
-        window.logger.logMessage(
-          `[New Chat Subpage]: Error during SDP drop: (${error.message})`,
-        );
-        drop_sdp_state = "drop-sdp-illegal-drop";
-        await tick();
-        setTimeout(async () => {
-          drop_sdp_state = "drop-sdp-enabled";
-          await tick();
-        }, 1000);
-        return;
+      if (!conversation_info) {
+        throw new Error("No valide information obtained from dropped SDP.");
       }
-    });
-  }
 
-  function genHelpTxt() {
-    switch (gen_sdp_state) {
-      case "gen-sdp-enabled":
-        return "Click here to generate Estac file.";
-      case "gen-sdp-disabled":
-        return "Estac file generation in progress.";
-      case "gen-sdp-allow-drag":
-        return "Drag and drop the Estac file";
-      default:
-        return "Click here to generate Estac file.";
+      window.logger.logMessage(
+        `[New Chat Subpage]: SDP dropped successfully: ${conversation_info.conv_id}.`,
+      );
+
+      if (dropPhase === Phase.IDLE) {
+        // No generation yet: this is the callee side
+        await generateAnswer(conversation_info);
+      } else {
+        // Offer already generated: assume the dropped file is the answer
+        await validateConversation(conversation_info);
+      }
+    } catch (error) {
+      window.logger.logMessage(
+        `[New Chat Subpage]: Error during SDP drop: (${error.message})`,
+      );
+      markDropInvalid(dropPhase);
     }
   }
-
-  function dropHelpTxt() {
-    switch (drop_sdp_state) {
-      case "drop-sdp-enabled":
-        return "Drop the Estac file here to receive Estac file.";
-      case "drop-sdp-enabled-dragover":
-        return "Release to drop the Estac file here.";
-      case "drop-sdp-disabled":
-        return "Estac file received successfully.";
-      case "drop-sdp-illegal-drop":
-        return "Wrong or corrupted file dropped.";
-      case "drop-sdp-dropping":
-        return "Receiving Estac file...";
-      default:
-        return "Drop the Estac file here.";
-    }
-  }
-
-  onMount(() => {
-    // set up drop area on mount
-    setDropComp("drop-sdp-enabled");
-  });
 
   onDestroy(() => {
+    clearTimeout(dropRecoveryTimer);
     if (browser) {
       if (!isValidConversation && conversation_id) {
         window.logger.logMessage(
@@ -288,6 +316,7 @@
     <input
       id="title-input"
       placeholder="Title of the converstation goes to here..."
+      bind:value={title}
     />
   </div>
   <p class="title">Generate Estac</p>
@@ -298,32 +327,43 @@
     tabindex=""
     onclick={genSDPOnClick}
     onkeydown={(e) => e.key === "Enter" && genSDPOnClick()}
-    class="gen-sdp-base {gen_sdp_state}"
+    class="gen-sdp-base {genClass}"
+    draggable={dragFilePath !== null ? "true" : "false"}
+    ondragstart={onDragStart}
   >
-    {#if gen_sdp_state === "gen-sdp-enabled"}
-      <IconGensdp scale="2" />
-    {:else if gen_sdp_state === "gen-sdp-disabled"}
-      <IconHourglass scale="2" />
-    {:else if gen_sdp_state === "gen-sdp-allow-drag"}
+    {#if dragFilePath !== null}
       <IconDragclick scale="2" />
+    {:else if panelPhase === Phase.IDLE}
+      <IconGensdp scale="2" />
+    {:else if panelPhase === Phase.CONNECTED}
+      <IconCheck scale="2" />
+    {:else}
+      <IconHourglass scale="2" />
     {/if}
-    <p class="help-text">{genHelpTxt()}</p>
+    <p class="help-text">{genHelp}</p>
   </div>
   <p class="title">Receive Estac</p>
   <hr class="sepline" />
-  <div class="drop-sdp-base {drop_sdp_state}">
-    {#if drop_sdp_state === "drop-sdp-enabled"}
+  <div
+    class="drop-sdp-base {dropClass}"
+    role="region"
+    aria-label="Receive Estac file"
+    ondragover={onDragOver}
+    ondragleave={onDragLeave}
+    ondrop={onDrop}
+  >
+    {#if dropClass === "drop-sdp-enabled"}
       <IconOpenfile scale="2" />
-    {:else if drop_sdp_state === "drop-sdp-enabled-dragover"}
+    {:else if dropClass === "drop-sdp-enabled-dragover"}
       <IconDragclick scale="2" />
-    {:else if drop_sdp_state === "drop-sdp-disabled"}
+    {:else if dropClass === "drop-sdp-disabled"}
       <IconCheck scale="2" />
-    {:else if drop_sdp_state === "drop-sdp-illegal-drop"}
+    {:else if dropClass === "drop-sdp-illegal-drop"}
       <IconBlock scale="2" />
-    {:else if drop_sdp_state === "drop-sdp-dropping"}
+    {:else if dropClass === "drop-sdp-dropping"}
       <IconHourglass scale="2" />
     {/if}
-    <p class="help-text">{dropHelpTxt()}</p>
+    <p class="help-text">{dropHelp}</p>
   </div>
 </div>
 

@@ -25,8 +25,15 @@
     window.logger.logMessage("[Main Page]: Main page mounted");
   });
 
-  function loadNewConv() {
-    clinfo = structuredClone(new_chat_load_info);
+  async function enterConversation(info = {}) {
+    const title = typeof info.title === "string" ? info.title.trim() : "";
+    clinfo = {
+      loaded: true,
+      conversation_name: title || "New Chat",
+      conversation_id: info.conv_id ?? null,
+    };
+    await tick(); // wait for chat subpage to be rendered
+    csubref = chat_subpage.self;
   }
 
   // send text function
@@ -51,7 +58,7 @@
         hour12: false,
       }),
       text: msg,
-      isloacal: true,
+      isLocal: true,
     };
     if (csubref && csubref.addMessage) {
       csubref.addMessage(newMessage);
@@ -75,8 +82,8 @@
 
   async function switchConversation() {
     let newMessagesLog = [
-      { id: "1", text: testText, isloacal: false },
-      { id: "2", text: "Hi! How are you?", isloacal: true },
+      { id: "1", text: testText, isLocal: false },
+      { id: "2", text: "Hi! How are you?", isLocal: true },
     ];
     clinfo.loaded = true;
     clinfo.conversation_name = "Conversation 1";
@@ -146,7 +153,7 @@
         </div>
       {:else}
         <div class="newsubpage-holder">
-          <NewChatSubpage ready={loadNewConv} bind:this={chat_subpage} />
+          <NewChatSubpage ready={enterConversation} bind:this={chat_subpage} />
         </div>
       {/if}
     </div>

@@ -43,6 +43,25 @@ const ICESERVERURLS = [
 ];
 let conv_table = {}; // Stores active conversations
 
+/**
+ * Build a log-safe summary of an ESTAC conversation payload.
+ * Never logs raw SDP or ICE candidate bodies, which can contain peer
+ * IP addresses (host candidates) — only structural metadata is emitted.
+ */
+function summarizeEstac(estac) {
+  const conns = estac?.connections ?? {};
+  const summary = {};
+  for (const name of Object.keys(conns)) {
+    const conn = conns[name];
+    summary[name] = {
+      sdpLen: typeof conn?.sdp === "string" ? conn.sdp.length : 0,
+      iceCount: Array.isArray(conn?.ices) ? conn.ices.length : 0,
+      channels: Array.isArray(conn?.channels) ? conn.channels : [],
+    };
+  }
+  return JSON.stringify({ conv_id: estac?.conv_id, isoffer: estac?.isoffer, connections: summary });
+}
+
 function setupNewBootstrapChannel(channel, conv_id) {
   window.logger.logMessage(`[RTC Host]: Setting up RTC Channel "bootstrap" for connection ID ${conv_id}.`);
   channel.onopen = () => {
@@ -50,8 +69,8 @@ function setupNewBootstrapChannel(channel, conv_id) {
   };
   channel.onmessage = async (event) => {
     let estac = await window.estac.decode(new Uint8Array(event.data));
-    window.logger.logMessage(`[RTC Host]: Received ESTAC data on bootstrap channel for connection ID ${conv_id}: ${estac}.`);
-    window.logger.logMessage(JSON.stringify(estac));
+    window.logger.logMessage(`[RTC Host]: Received ESTAC data on bootstrap channel for connection ID ${conv_id}.`);
+    window.logger.logMessage(`[RTC Host]: ESTAC summary: ${summarizeEstac(estac)}.`);
     if (estac.isoffer) {
       await genAnswerSdpAndIce(estac);
       let serializable_conv = serializeConnInfo(conv_id, Object.keys(estac.connections), false);
@@ -70,7 +89,12 @@ function setupNewChatChannel(channel, conv_id) {
     channel.send("Hello from RTC Host!");
   };
   channel.onmessage = (event) => {
-    window.logger.logMessage(`[RTC Host]: Received chat message on connection ID ${conv_id}: ${event.data}.`);
+    // Only log metadata: chat content is user data and must not be persisted
+    // to the plaintext app.log file.
+    const len = typeof event.data === "string"
+      ? event.data.length
+      : (event.data?.byteLength ?? 0);
+    window.logger.logMessage(`[RTC Host]: Received chat message on connection ID ${conv_id} (${len} chars); content not logged.`);
     return;
   }
 }
@@ -80,7 +104,7 @@ function setupNewDataChannel(channel, conv_id) {
   channel.onopen = () => {
     window.logger.logMessage(`[RTC Host]: RTC Data Channel opened for connection ID ${conv_id}.`);
   };
-  channel.onmessage = (event) => { return; }
+  channel.onmessage = () => { return; }
 }
 
 function assignChannelSetup(channel_name) {
@@ -194,7 +218,7 @@ function serializeConnInfo(conv_id, conn_names, isoffer = true) {
  */
 async function genEstacFile(conv_id, conn_names = ["bootstrap"], isoffer) {
   let serializable_conv = serializeConnInfo(conv_id, conn_names, isoffer);
-  window.logger.logMessage(`[RTC Host]: Generating ESTAC file for conversation ID ${conv_id}:${JSON.stringify(serializable_conv)}.`);
+  window.logger.logMessage(`[RTC Host]: Generating ESTAC file for conversation ID ${conv_id}:${summarizeEstac(serializable_conv)}.`);
 
   try {
     let estac_file_path = await window.estac.createEstacFile(serializable_conv);
@@ -307,8 +331,11 @@ async function genAnswerSdpAndIce(offer) {
     window.logger.logMessage(`[RTC Host]: Remote SDP offer set for ${newConn} of connection ID ${offer.conv_id}.`);
 
     conv_table[offer.conv_id].connections[newConn].channels = {}
-    offer.connections[newConn].ices.forEach(async (ice) =>
-      await conn.addIceCandidate(new RTCIceCandidate(ice)))
+    // Add remote ICE candidates sequentially and await each one so failures
+    // propagate and no fire-and-forget async work is left dangling.
+    for (const ice of offer.connections[newConn].ices) {
+      await conn.addIceCandidate(new RTCIceCandidate(ice));
+    }
 
     conn.ondatachannel = (event) => {
       assignChannelSetup(event.channel.label)(event.channel, offer.conv_id);
@@ -358,22 +385,45 @@ async function genAnswerSdpAndIce(offer) {
 async function gatherIces(timeout, rtcpc, candidates) {
   window.logger.logMessage("[RTC Host]: Gathering ICE candidates...");
   return new Promise((resolve) => {
+    let finished = false;
+    let timer = null;
+
+    const finish = (reason) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      window.logger.logMessage(`[RTC Host]: ICE candidate gathering finished (${reason}).`);
+      resolve(candidates);
+    };
+
     rtcpc.onicecandidate = (event) => {
       if (event.candidate) {
-        window.logger.logMessage(`[RTC Host]: New ICE candidate gathered: (${event.candidate.candidate}).`);
+        // Do not log the full candidate string: it can contain the local
+        // peer's IP. Log only positional metadata.
+        window.logger.logMessage(`[RTC Host]: New ICE candidate ${candidates.length + 1} (sdpMid: ${event.candidate.sdpMid ?? "null"}, sdpMLineIndex: ${event.candidate.sdpMLineIndex ?? "null"}).`);
         candidates.push({
           candidate: event.candidate.candidate,
           sdpMid: event.candidate.sdpMid,
           sdpMLineIndex: event.candidate.sdpMLineIndex,
         });
       } else {
-        window.logger.logMessage("[RTC Host]: ICE candidate gathering complete.");
+        // The final icecandidate event carries candidate === null and signals
+        // that gathering has completed; treat it as the normal completion path.
+        finish("final-null-candidate");
       }
     };
 
-    setTimeout(() => {
-      window.logger.errorMessage("[RTC Host]: ICE candidate gathering timed out.");
-      resolve(candidates);
+    rtcpc.onicegatheringstatechange = () => {
+      if (rtcpc.iceGatheringState === "complete") {
+        finish("gatheringstate-complete");
+      }
+    };
+
+    // Timeout is only a fallback in case gathering stalls (e.g. no network);
+    // once finish() runs it is cleared so it never fires after normal completion.
+    timer = setTimeout(() => {
+      window.logger.warnMessage(`[RTC Host]: ICE candidate gathering timed out after ${timeout}ms, proceeding with ${candidates.length} gathered candidate(s).`);
+      finish("timeout");
     }, timeout);
   });
 }
