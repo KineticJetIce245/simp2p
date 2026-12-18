@@ -1,6 +1,7 @@
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog } = require("electron");
 const { logToFile } = require("./svr/main/logger.cjs");
 const { createEstacFile, clearEstacFiles, receiveEstacBuffer, receiveEstacUrl, encodeData, decodeData } = require("./svr/main/estac_file_ops.cjs");
+const { createIncomingFileStore, MAX_FILE_CHUNK_SIZE, MAX_FILE_SIZE } = require("./svr/main/file_transfer_store.cjs");
 const { randomUUID } = require("crypto");
 const path = require("path");
 
@@ -12,8 +13,65 @@ if (process.env.VITE_DEV) {
 }
 
 const RTC_HOST_REPLY_TIMEOUT_MS = 60 * 1000;
+const FILE_IPC_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
 
 let rtc_host = null;
+let mainWindow = null;
+
+const incomingFiles = createIncomingFileStore({
+  dialog,
+  getDownloadsPath: () => app.getPath("downloads"),
+  getParentWindow: () => mainWindow,
+  onLog: (message) => logToFile(`[Main]: ${message}`, "Warn"),
+});
+
+function assertSafeConvId(conv_id) {
+  if (!Number.isSafeInteger(conv_id) || conv_id < 0) {
+    throw new Error("Invalid conversation id.");
+  }
+}
+
+function assertTransferId(transfer_id) {
+  if (
+    typeof transfer_id !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(transfer_id)
+  ) {
+    throw new Error("Invalid file transfer id.");
+  }
+}
+
+function hasControlChars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function assertFileMetadata(meta) {
+  if (meta === null || typeof meta !== "object" || Array.isArray(meta)) {
+    throw new Error("File metadata must be an object.");
+  }
+  if (
+    typeof meta.name !== "string" ||
+    meta.name.length === 0 ||
+    meta.name.length > 255 ||
+    hasControlChars(meta.name)
+  ) {
+    throw new Error("File name is invalid.");
+  }
+  if (!Number.isSafeInteger(meta.size) || meta.size < 0 || meta.size > MAX_FILE_SIZE) {
+    throw new Error("File size is invalid.");
+  }
+  return { name: meta.name, size: meta.size };
+}
+
+function toUint8Array(data) {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
 
 // The only WebContents allowed to use our IPC handlers. Populated as each
 // window is created. Anything else (a compromised/injected frame, a devtools
@@ -53,6 +111,7 @@ function createMainWindow() {
       sandbox: true,
     }
   });
+  mainWindow = win;
   trustedWebContents.add(win.webContents);
   hardenWebContents(win.webContents);
 
@@ -72,9 +131,13 @@ function createMainWindow() {
   win.removeMenu();
 
   win.on("closed", () => {
+    trustedWebContents.delete(win.webContents);
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
     if (process.platform !== "darwin") {
       clearEstacFiles();
-      app.quit();
+      incomingFiles.abortAllIncoming().finally(() => app.quit());
     }
   });
 }
@@ -158,7 +221,7 @@ ipcMain.handle("estac-decode", async (event, data) => {
  * other windows cannot guess or spoof it, and a timeout guarantees the promise
  * settles and the temporary IPC listener is removed even if rtc_host stalls.
  */
-function proxyToRtcHost(requestChannel, ...args) {
+function proxyToRtcHostWithTimeout(timeoutMs, requestChannel, ...args) {
   return new Promise((resolve, reject) => {
     if (!rtc_host || rtc_host.isDestroyed() || rtc_host.webContents.isDestroyed()) {
       reject(new Error("rtc_host window is not available."));
@@ -193,9 +256,13 @@ function proxyToRtcHost(requestChannel, ...args) {
       settled = true;
       cleanup();
       reject(new Error(`Timed out waiting for rtc_host reply on ${requestChannel}.`));
-    }, RTC_HOST_REPLY_TIMEOUT_MS);
+    }, timeoutMs);
     rtc_host.webContents.send(requestChannel, replyChannel, ...args);
   });
+}
+
+function proxyToRtcHost(requestChannel, ...args) {
+  return proxyToRtcHostWithTimeout(RTC_HOST_REPLY_TIMEOUT_MS, requestChannel, ...args);
 }
 
 ipcMain.handle("rtchost-bstrap-conv", async (event) => {
@@ -216,4 +283,89 @@ ipcMain.handle("rtchost-load-estac", async (event, conn_info) => {
 ipcMain.handle("rtchost-new-connection", async (event, conv_id, channel_type) => {
   assertTrustedSender(event);
   return proxyToRtcHost("rtchost-on-new-conn-request", conv_id, channel_type);
+});
+
+ipcMain.handle("rtchost-send-chat-message", async (event, conv_id, text) => {
+  assertTrustedSender(event);
+  assertSafeConvId(conv_id);
+  if (
+    typeof text !== "string" ||
+    text.trim().length === 0 ||
+    Buffer.byteLength(text, "utf8") > MAX_CHAT_MESSAGE_BYTES
+  ) {
+    throw new Error("Invalid chat message.");
+  }
+  return proxyToRtcHost("rtchost-on-send-chat-request", conv_id, text);
+});
+
+ipcMain.handle("rtchost-file-send-begin", async (event, conv_id, meta) => {
+  assertTrustedSender(event);
+  assertSafeConvId(conv_id);
+  const safeMeta = assertFileMetadata(meta);
+  return proxyToRtcHostWithTimeout(FILE_IPC_TIMEOUT_MS, "rtchost-on-file-send-begin-request", conv_id, safeMeta);
+});
+
+ipcMain.handle("rtchost-file-send-chunk", async (event, transfer_id, chunk) => {
+  assertTrustedSender(event);
+  assertTransferId(transfer_id);
+  const bytes = toUint8Array(chunk);
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_FILE_CHUNK_SIZE) {
+    throw new Error("Invalid file chunk.");
+  }
+  return proxyToRtcHost("rtchost-on-file-send-chunk-request", transfer_id, chunk);
+});
+
+ipcMain.handle("rtchost-file-send-end", async (event, transfer_id) => {
+  assertTrustedSender(event);
+  assertTransferId(transfer_id);
+  return proxyToRtcHostWithTimeout(FILE_IPC_TIMEOUT_MS, "rtchost-on-file-send-end-request", transfer_id);
+});
+
+ipcMain.handle("rtchost-file-send-cancel", async (event, transfer_id) => {
+  assertTrustedSender(event);
+  assertTransferId(transfer_id);
+  return proxyToRtcHost("rtchost-on-file-send-cancel-request", transfer_id);
+});
+
+const ALLOWED_RTC_EVENTS = new Set(["conversation-ready", "chat-message", "file-transfer"]);
+
+ipcMain.on("rtchost-event", (event, payload) => {
+  try {
+    assertTrustedSender(event, true);
+  } catch (error) {
+    logToFile(`[Main]: Rejected rtc_host event: ${error.message}`, "Warn");
+    return;
+  }
+  if (
+    payload === null ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    !ALLOWED_RTC_EVENTS.has(payload.type)
+  ) {
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return;
+  }
+  mainWindow.webContents.send("rtchost-event", payload);
+});
+
+ipcMain.handle("file-incoming-open", async (event, meta) => {
+  assertTrustedSender(event, true);
+  return await incomingFiles.openIncoming(meta);
+});
+
+ipcMain.handle("file-incoming-write", async (event, session_id, chunk) => {
+  assertTrustedSender(event, true);
+  return await incomingFiles.writeChunk(session_id, chunk);
+});
+
+ipcMain.handle("file-incoming-finish", async (event, session_id) => {
+  assertTrustedSender(event, true);
+  return await incomingFiles.finishIncoming(session_id);
+});
+
+ipcMain.handle("file-incoming-abort", async (event, session_id) => {
+  assertTrustedSender(event, true);
+  return await incomingFiles.abortIncoming(session_id);
 });

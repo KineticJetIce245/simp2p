@@ -15,44 +15,43 @@ contextBridge.exposeInMainWorld("logger", {
   },
 });
 
-contextBridge.exposeInMainWorld("rtchost", {
-  onBstrapConvRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-bstrap-conv-request", async (event, reply) => {
-      try {
-        const result = await callback();
-        ipcRenderer.send(reply, { success: true, data: result });
-      } catch (error) {
-        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
-      }
-    }),
-  onBstrapConvAnswerRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-bstrap-conv-answer-request", async (event, reply, conv_info) => {
-      try {
-        const result = await callback(conv_info);
-        ipcRenderer.send(reply, { success: true, data: result });
-      } catch (error) {
-        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
-      }
-    }),
-  onLoadSdpAndIcesRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-load-estac-request", async (event, reply, conv_info) => {
-      try {
-        const result = await callback(conv_info);
-        ipcRenderer.send(reply, { success: true, data: result });
-      } catch (error) {
-        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
-      }
-    }),
-  onNewConnRequest: (callback) =>
-    ipcRenderer.on("rtchost-on-new-conn-request", async (event, reply, conv_id, channel_type) => {
-      try {
-        const result = await callback(conv_id, channel_type);
-        ipcRenderer.send(reply, { success: true, data: result });
-      } catch (error) {
-        ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
-      }
+function registerRequestHandler(channel, callback) {
+  if (typeof callback !== "function") {
+    throw new TypeError(`Request handler for ${channel} must be a function.`);
+  }
+  ipcRenderer.on(channel, async (_event, reply, ...args) => {
+    try {
+      const result = await callback(...args);
+      ipcRenderer.send(reply, { success: true, data: result });
+    } catch (error) {
+      ipcRenderer.send(reply, { success: false, error: error?.message ?? String(error) });
     }
-    ),
+  });
+}
+
+contextBridge.exposeInMainWorld("rtchost", {
+  // rtc_host window side: main proxies UI requests here.
+  onBstrapConvRequest: (callback) =>
+    registerRequestHandler("rtchost-on-bstrap-conv-request", callback),
+  onBstrapConvAnswerRequest: (callback) =>
+    registerRequestHandler("rtchost-on-bstrap-conv-answer-request", callback),
+  onLoadSdpAndIcesRequest: (callback) =>
+    registerRequestHandler("rtchost-on-load-estac-request", callback),
+  onNewConnRequest: (callback) =>
+    registerRequestHandler("rtchost-on-new-conn-request", callback),
+  onSendChatRequest: (callback) =>
+    registerRequestHandler("rtchost-on-send-chat-request", callback),
+  onFileSendBeginRequest: (callback) =>
+    registerRequestHandler("rtchost-on-file-send-begin-request", callback),
+  onFileSendChunkRequest: (callback) =>
+    registerRequestHandler("rtchost-on-file-send-chunk-request", callback),
+  onFileSendEndRequest: (callback) =>
+    registerRequestHandler("rtchost-on-file-send-end-request", callback),
+  onFileSendCancelRequest: (callback) =>
+    registerRequestHandler("rtchost-on-file-send-cancel-request", callback),
+  emitEvent: (payload) => ipcRenderer.send("rtchost-event", payload),
+
+  // Main window side: UI calls.
   bstrapConv: () => ipcRenderer.invoke("rtchost-bstrap-conv"),
   bstrapConvAnswer: (conv_info) =>
     ipcRenderer.invoke("rtchost-bstrap-conv-answer", conv_info),
@@ -60,6 +59,31 @@ contextBridge.exposeInMainWorld("rtchost", {
     ipcRenderer.invoke("rtchost-load-estac", conn_info),
   newConnection: (conv_id, channel_type) =>
     ipcRenderer.invoke("rtchost-new-connection", conv_id, channel_type),
+  sendChatMessage: (conv_id, text) =>
+    ipcRenderer.invoke("rtchost-send-chat-message", conv_id, text),
+  beginFileSend: (conv_id, meta) =>
+    ipcRenderer.invoke("rtchost-file-send-begin", conv_id, meta),
+  sendFileChunk: (transfer_id, chunk) =>
+    ipcRenderer.invoke("rtchost-file-send-chunk", transfer_id, chunk),
+  endFileSend: (transfer_id) =>
+    ipcRenderer.invoke("rtchost-file-send-end", transfer_id),
+  cancelFileSend: (transfer_id) =>
+    ipcRenderer.invoke("rtchost-file-send-cancel", transfer_id),
+  onEvent: (callback) => {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("rtchost-event", listener);
+    return () => ipcRenderer.removeListener("rtchost-event", listener);
+  },
+});
+
+contextBridge.exposeInMainWorld("incomingFiles", {
+  open: (meta) => ipcRenderer.invoke("file-incoming-open", meta),
+  write: (session_id, chunk) => ipcRenderer.invoke("file-incoming-write", session_id, chunk),
+  finish: (session_id) => ipcRenderer.invoke("file-incoming-finish", session_id),
+  abort: (session_id) => ipcRenderer.invoke("file-incoming-abort", session_id),
 });
 
 contextBridge.exposeInMainWorld("estac", {

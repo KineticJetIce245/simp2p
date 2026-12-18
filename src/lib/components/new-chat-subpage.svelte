@@ -8,7 +8,7 @@
   import IconOpenfile from "$lib/assets/icons/icon_openfile.svelte";
   import IconBlock from "$lib/assets/icons/icon_block.svelte";
   import IconCheck from "$lib/assets/icons/icon_check.svelte";
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { browser } from "$app/environment";
 
   export let ready = () => {};
@@ -36,6 +36,12 @@
   let conversation_id = null;
   let estac_path = "";
   let isValidConversation = false;
+  let handshakeAwaitingChat = false;
+  let chatReadySignal = false;
+  let readySent = false;
+  let awaitingChatTimer = null;
+  let offRtcEvents = null;
+  const HANDSHAKE_READY_TIMEOUT_MS = 20 * 1000;
 
   // While a rejected drop is being shown, the generation panel keeps showing
   // whichever state the user was in before the drop.
@@ -92,12 +98,58 @@
   function resetStates() {
     clearTimeout(dropRecoveryTimer);
     dropRecoveryTimer = null;
+    clearTimeout(awaitingChatTimer);
+    awaitingChatTimer = null;
     phase = Phase.IDLE;
     dropInvalidFallback = Phase.IDLE;
     isDragOver = false;
     conversation_id = null;
     estac_path = "";
     isValidConversation = false;
+    handshakeAwaitingChat = false;
+    chatReadySignal = false;
+    readySent = false;
+  }
+
+  function maybeEnterChat() {
+    if (readySent || !handshakeAwaitingChat || !chatReadySignal || conversation_id === null) {
+      return;
+    }
+    readySent = true;
+    isValidConversation = true;
+    phase = Phase.CONNECTED;
+    clearTimeout(awaitingChatTimer);
+    awaitingChatTimer = null;
+    try {
+      ready({ conv_id: conversation_id, title: title.trim() });
+    } catch (error) {
+      window.logger.errorMessage(
+        `[New Chat Subpage]: Error entering conversation: ${error.message}`,
+      );
+    }
+  }
+
+  function handleRtcEvent(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.type === "conversation-ready" && payload.conv_id === conversation_id) {
+      chatReadySignal = true;
+      maybeEnterChat();
+    }
+  }
+
+  function waitForCallerChatChannel() {
+    handshakeAwaitingChat = true;
+    maybeEnterChat();
+    if (readySent) return;
+    clearTimeout(awaitingChatTimer);
+    awaitingChatTimer = setTimeout(() => {
+      awaitingChatTimer = null;
+      if (!readySent) {
+        window.logger.logMessage("[New Chat Subpage]: Timed out waiting for the chat channel.");
+        alert("Failed to establish the connection, reason: timed out waiting for the chat channel.");
+        resetStates();
+      }
+    }, HANDSHAKE_READY_TIMEOUT_MS);
   }
 
   function markDropInvalid(fallbackPhase) {
@@ -168,6 +220,8 @@
       );
       estac_path = result.estac_path;
       phase = Phase.ANSWER_READY;
+      handshakeAwaitingChat = true;
+      maybeEnterChat();
     } catch (error) {
       window.logger.logMessage(
         `[New Chat Subpage]: Error during SDP generation on drop: ${error.message}`,
@@ -208,6 +262,7 @@
     // At here, the connection should be established
     try {
       await window.rtchost.newConnection(conversation_id, "chat");
+      await window.rtchost.newConnection(conversation_id, "file");
     } catch (error) {
       window.logger.logMessage(
         `[New Chat Subpage]: Error establishing new connection: ${error.message}`,
@@ -217,15 +272,7 @@
       return;
     }
 
-    isValidConversation = true;
-    phase = Phase.CONNECTED;
-    try {
-      ready({ conv_id: conversation_id, title: title.trim() });
-    } catch (error) {
-      window.logger.errorMessage(
-        `[New Chat Subpage]: Error entering conversation: ${error.message}`,
-      );
-    }
+    waitForCallerChatChannel();
   }
 
   function isDropEnabled() {
@@ -296,8 +343,22 @@
     }
   }
 
+  onMount(() => {
+    if (typeof window.rtchost.onEvent === "function") {
+      offRtcEvents = window.rtchost.onEvent(handleRtcEvent);
+    }
+  });
+
   onDestroy(() => {
     clearTimeout(dropRecoveryTimer);
+    clearTimeout(awaitingChatTimer);
+    if (typeof offRtcEvents === "function") {
+      try {
+        offRtcEvents();
+      } catch (error) {
+        window.logger.warnMessage(`[New Chat Subpage]: Failed to remove RTC event listener (${error.message}).`);
+      }
+    }
     if (browser) {
       if (!isValidConversation && conversation_id) {
         window.logger.logMessage(

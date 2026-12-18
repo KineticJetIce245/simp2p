@@ -1,15 +1,15 @@
 <svelte:options customElement="chat-subpage" />
 
 <script>
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
 
   import "$lib/theme.css";
   let messages = $state([]);
+  let message_observer = null;
 
   export const self = {
     addMessage: (next_message) => {
       messages = [...messages, next_message];
-      console.log("Message added to chat subpage:", next_message);
     },
     switchMessages: (new_messages_log) => {
       messages = new_messages_log;
@@ -18,10 +18,15 @@
 
   onMount(() => {
     let messageHolder = document.querySelector(".message-holder");
-    var mhobserver = new MutationObserver(() => {
+    message_observer = new MutationObserver(() => {
       messageHolder.scrollIntoView({ behavior: "smooth", block: "end" });
     });
-    mhobserver.observe(messageHolder, { childList: true });
+    message_observer.observe(messageHolder, { childList: true });
+  });
+
+  onDestroy(() => {
+    message_observer?.disconnect();
+    message_observer = null;
   });
 </script>
 

@@ -43,6 +43,144 @@ const ICESERVERURLS = [
 ];
 let conv_table = {}; // Stores active conversations
 
+const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
+const FILE_CHUNK_SIZE = 64 * 1024;
+const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 GiB
+const FILE_BUFFER_HIGH_WATER = 1024 * 1024;
+const CHANNEL_OPEN_TIMEOUT_MS = 15 * 1000;
+const CONNECTION_TIMEOUT_MS = 15 * 1000;
+const FILE_ACCEPT_TIMEOUT_MS = 5 * 60 * 1000;
+const FILE_FINISH_TIMEOUT_MS = 5 * 60 * 1000;
+const TRANSFER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const fileChannelStates = new Map(); // conv_id -> active file channel state
+const activeOutgoingTransfers = new Map(); // transfer_id -> outgoing transfer record
+
+function emitEvent(payload) {
+  try {
+    window.rtchost.emitEvent(payload);
+  } catch (error) {
+    window.logger.warnMessage(`[RTC Host]: Failed to emit UI event (${error.message}).`);
+  }
+}
+
+function assertSafeConvId(conv_id) {
+  if (!Number.isSafeInteger(conv_id) || conv_id < 0) {
+    throw new Error("Invalid conversation id.");
+  }
+}
+
+function isValidTransferId(transfer_id) {
+  return typeof transfer_id === "string" && TRANSFER_ID_PATTERN.test(transfer_id);
+}
+
+function hasControlChars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateFileMeta(meta) {
+  if (meta === null || typeof meta !== "object" || Array.isArray(meta)) {
+    throw new Error("File metadata must be an object.");
+  }
+  if (
+    typeof meta.name !== "string" ||
+    meta.name.length === 0 ||
+    meta.name.length > 255 ||
+    hasControlChars(meta.name)
+  ) {
+    throw new Error("File name is invalid.");
+  }
+  if (!Number.isSafeInteger(meta.size) || meta.size < 0 || meta.size > MAX_FILE_SIZE) {
+    throw new Error("File size is invalid.");
+  }
+  return { name: meta.name, size: meta.size };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function findChannel(conv_id, channel_name) {
+  const conv = conv_table[conv_id];
+  if (!conv || !conv.connections) return null;
+  for (const conn of Object.values(conv.connections)) {
+    const channel = conn?.channels?.[channel_name];
+    if (channel) return channel;
+  }
+  return null;
+}
+
+async function waitForOpenChannel(conv_id, channel_name, timeoutMs = CHANNEL_OPEN_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const channel = findChannel(conv_id, channel_name);
+    if (channel && channel.readyState === "open") return channel;
+    if (!conv_table[conv_id]) {
+      throw new Error(`Conversation ${conv_id} is no longer available.`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for the ${channel_name} data channel.`);
+    }
+    await sleep(25);
+  }
+}
+
+function waitForRtcConnection(rtcpc, timeoutMs = CONNECTION_TIMEOUT_MS) {
+  if (rtcpc.connectionState === "connected") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      rtcpc.removeEventListener("connectionstatechange", onStateChange);
+      if (timer !== null) clearTimeout(timer);
+    };
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve();
+    };
+    const onStateChange = () => {
+      if (rtcpc.connectionState === "connected") {
+        finish();
+      } else if (rtcpc.connectionState === "failed" || rtcpc.connectionState === "closed") {
+        finish(new Error(`Peer connection ${rtcpc.connectionState}.`));
+      }
+    };
+    timer = setTimeout(() => {
+      finish(new Error(`Timed out waiting for peer connection after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    rtcpc.addEventListener("connectionstatechange", onStateChange);
+    onStateChange();
+  });
+}
+
+function sendFileControl(state, message) {
+  if (state.channel.readyState !== "open") {
+    throw new Error("File data channel is not open.");
+  }
+  state.channel.send(JSON.stringify(message));
+}
+
+function emitFileEvent(state, direction, transferState, transfer, extra = {}) {
+  emitEvent({
+    type: "file-transfer",
+    conv_id: state.conv_id,
+    transfer_id: transfer.id,
+    direction,
+    state: transferState,
+    name: transfer.name,
+    total: transfer.size,
+    transferred: transfer.sent ?? transfer.written ?? 0,
+    ...extra,
+  });
+}
+
 /**
  * Build a log-safe summary of an ESTAC conversation payload.
  * Never logs raw SDP or ICE candidate bodies, which can contain peer
@@ -68,16 +206,20 @@ function setupNewBootstrapChannel(channel, conv_id) {
     window.logger.logMessage(`[RTC Host]: RTC Channel "bootstrap" opened for connection ID ${conv_id}.`);
   };
   channel.onmessage = async (event) => {
-    let estac = await window.estac.decode(new Uint8Array(event.data));
-    window.logger.logMessage(`[RTC Host]: Received ESTAC data on bootstrap channel for connection ID ${conv_id}.`);
-    window.logger.logMessage(`[RTC Host]: ESTAC summary: ${summarizeEstac(estac)}.`);
-    if (estac.isoffer) {
-      await genAnswerSdpAndIce(estac);
-      let serializable_conv = serializeConnInfo(conv_id, Object.keys(estac.connections), false);
-      const binary_estac = await window.estac.encode(serializable_conv);
-      conv_table[conv_id].connections["bootstrap"].channels["bootstrap"].send(binary_estac);
-    } else {
-      await loadSdpAndIces(estac);
+    try {
+      let estac = await window.estac.decode(new Uint8Array(event.data));
+      window.logger.logMessage(`[RTC Host]: Received ESTAC data on bootstrap channel for connection ID ${conv_id}.`);
+      window.logger.logMessage(`[RTC Host]: ESTAC summary: ${summarizeEstac(estac)}.`);
+      if (estac.isoffer) {
+        await genAnswerSdpAndIce(estac);
+        let serializable_conv = serializeConnInfo(conv_id, Object.keys(estac.connections), false);
+        const binary_estac = await window.estac.encode(serializable_conv);
+        conv_table[conv_id].connections["bootstrap"].channels["bootstrap"].send(binary_estac);
+      } else {
+        await loadSdpAndIces(estac);
+      }
+    } catch (error) {
+      window.logger.errorMessage(`[RTC Host]: Error handling bootstrap channel data for connection ID ${conv_id} (${error?.message ?? error}).`);
     }
   };
 }
@@ -86,17 +228,414 @@ function setupNewChatChannel(channel, conv_id) {
   window.logger.logMessage(`[RTC Host]: Setting up new chat RTC Channel for connection ID ${conv_id}.`);
   channel.onopen = () => {
     window.logger.logMessage(`[RTC Host]: RTC Chat Channel opened for connection ID ${conv_id}.`);
-    channel.send("Hello from RTC Host!");
+    emitEvent({ type: "conversation-ready", conv_id });
+  };
+  channel.onclose = () => {
+    window.logger.logMessage(`[RTC Host]: RTC Chat Channel closed for connection ID ${conv_id}.`);
   };
   channel.onmessage = (event) => {
     // Only log metadata: chat content is user data and must not be persisted
     // to the plaintext app.log file.
-    const len = typeof event.data === "string"
-      ? event.data.length
-      : (event.data?.byteLength ?? 0);
-    window.logger.logMessage(`[RTC Host]: Received chat message on connection ID ${conv_id} (${len} chars); content not logged.`);
+    if (typeof event.data !== "string" || event.data.length === 0) {
+      window.logger.warnMessage(`[RTC Host]: Ignored a non-text chat message on connection ID ${conv_id}.`);
+      return;
+    }
+    const bytes = new TextEncoder().encode(event.data).byteLength;
+    if (bytes > MAX_CHAT_MESSAGE_BYTES) {
+      window.logger.warnMessage(`[RTC Host]: Ignored an oversized chat message on connection ID ${conv_id} (${bytes} bytes).`);
+      return;
+    }
+    window.logger.logMessage(`[RTC Host]: Received chat message on connection ID ${conv_id} (${bytes} bytes); content not logged.`);
+    emitEvent({ type: "chat-message", conv_id, text: event.data, received_at: Date.now() });
+  };
+}
+
+function setupNewFileChannel(channel, conv_id) {
+  window.logger.logMessage(`[RTC Host]: Setting up new file RTC Channel for connection ID ${conv_id}.`);
+  channel.binaryType = "arraybuffer";
+  const state = { conv_id, channel, outgoing: null, incoming: null, closed: false };
+  fileChannelStates.set(conv_id, state);
+  channel.onopen = () => {
+    window.logger.logMessage(`[RTC Host]: RTC File Channel opened for connection ID ${conv_id}.`);
+  };
+  channel.onerror = () => {
+    window.logger.warnMessage(`[RTC Host]: RTC File Channel reported an error for connection ID ${conv_id}.`);
+  };
+  channel.onclose = () => {
+    window.logger.logMessage(`[RTC Host]: RTC File Channel closed for connection ID ${conv_id}.`);
+    state.closed = true;
+    if (fileChannelStates.get(conv_id) === state) {
+      fileChannelStates.delete(conv_id);
+    }
+    if (state.outgoing) {
+      failOutgoing(state, state.outgoing, "File data channel closed.", "failed");
+    }
+    if (state.incoming) {
+      void failIncoming(state, state.incoming, "File data channel closed.", "failed", false);
+    }
+  };
+  channel.onmessage = (event) => {
+    handleFileChannelMessage(state, event.data);
+  };
+}
+
+function failOutgoing(state, outgoing, message, eventState = "failed") {
+  if (!outgoing || outgoing.settled) return;
+  outgoing.settled = true;
+  clearOutgoingTimers(outgoing);
+  activeOutgoingTransfers.delete(outgoing.id);
+  if (state.outgoing === outgoing) state.outgoing = null;
+  emitFileEvent(state, "send", eventState, outgoing, { error: message });
+  if (outgoing.rejectAccepted) {
+    const reject = outgoing.rejectAccepted;
+    outgoing.resolveAccepted = null;
+    outgoing.rejectAccepted = null;
+    reject(new Error(message));
+  }
+  if (outgoing.rejectFinish) {
+    const reject = outgoing.rejectFinish;
+    outgoing.resolveFinish = null;
+    outgoing.rejectFinish = null;
+    reject(new Error(message));
+  }
+}
+
+function clearOutgoingTimers(outgoing) {
+  if (outgoing.acceptTimer) {
+    clearTimeout(outgoing.acceptTimer);
+    outgoing.acceptTimer = null;
+  }
+  if (outgoing.finishTimer) {
+    clearTimeout(outgoing.finishTimer);
+    outgoing.finishTimer = null;
+  }
+}
+
+function completeOutgoing(state, outgoing) {
+  if (!outgoing || outgoing.settled) return;
+  outgoing.settled = true;
+  clearOutgoingTimers(outgoing);
+  activeOutgoingTransfers.delete(outgoing.id);
+  if (state.outgoing === outgoing) state.outgoing = null;
+  emitFileEvent(state, "send", "completed", outgoing);
+  if (outgoing.resolveFinish) {
+    const resolve = outgoing.resolveFinish;
+    outgoing.resolveFinish = null;
+    outgoing.rejectFinish = null;
+    resolve();
+  }
+}
+
+async function failIncoming(state, incoming, message, eventState = "failed", notifyPeer = eventState === "failed") {
+  if (!incoming || incoming.settled) return;
+  incoming.settled = true;
+  incoming.aborted = true;
+  if (state.incoming === incoming) state.incoming = null;
+  emitFileEvent(state, "receive", eventState, incoming, { error: message });
+  if (notifyPeer) {
+    try {
+      sendFileControl(state, { type: "file-error", id: incoming.id, message: message.slice(0, 300) });
+    } catch (error) {
+      window.logger.warnMessage(`[RTC Host]: Unable to notify peer about a file error (${error.message}).`);
+    }
+  }
+  if (incoming.sessionId) {
+    try {
+      await window.incomingFiles.abort(incoming.sessionId);
+    } catch (error) {
+      window.logger.warnMessage(`[RTC Host]: Unable to discard incomplete received file (${error.message}).`);
+    }
+  }
+}
+
+function clearIncoming(state, incoming) {
+  if (state.incoming === incoming) {
+    state.incoming = null;
+  }
+}
+
+async function handleFileStart(state, msg) {
+  if (!isValidTransferId(msg.id)) return;
+  let meta;
+  try {
+    meta = validateFileMeta({ name: msg.name, size: msg.size });
+  } catch {
+    try {
+      sendFileControl(state, { type: "file-reject", id: msg.id, reason: "invalid" });
+    } catch (controlError) {
+      window.logger.warnMessage(`[RTC Host]: Unable to reject an invalid file offer (${controlError.message}).`);
+    }
     return;
   }
+
+  if (state.incoming) {
+    try {
+      sendFileControl(state, { type: "file-reject", id: msg.id, reason: "busy" });
+    } catch (controlError) {
+      window.logger.warnMessage(`[RTC Host]: Unable to reject a concurrent file offer (${controlError.message}).`);
+    }
+    return;
+  }
+
+  const incoming = {
+    id: msg.id,
+    name: meta.name,
+    size: meta.size,
+    received: 0,
+    written: 0,
+    sessionId: null,
+    status: "prompting",
+    ending: false,
+    aborted: false,
+    settled: false,
+    writeChain: Promise.resolve(),
+  };
+  state.incoming = incoming;
+  emitFileEvent(state, "receive", "waiting", incoming);
+
+  let opened;
+  try {
+    opened = await window.incomingFiles.open({ name: meta.name, size: meta.size });
+  } catch (error) {
+    await failIncoming(state, incoming, error?.message ?? "Unable to open the save dialog.", "failed", true);
+    return;
+  }
+
+  if (incoming.aborted || incoming.settled || state.incoming !== incoming) {
+    if (opened?.accepted && opened.session_id) {
+      try {
+        await window.incomingFiles.abort(opened.session_id);
+      } catch (error) {
+        window.logger.warnMessage(`[RTC Host]: Unable to discard a cancelled file session (${error.message}).`);
+      }
+    }
+    return;
+  }
+
+  if (!opened || !opened.accepted || !opened.session_id) {
+    incoming.settled = true;
+    clearIncoming(state, incoming);
+    emitFileEvent(state, "receive", "cancelled", incoming);
+    try {
+      sendFileControl(state, { type: "file-reject", id: incoming.id, reason: "cancelled" });
+    } catch (error) {
+      window.logger.warnMessage(`[RTC Host]: Unable to notify peer about a cancelled transfer (${error.message}).`);
+    }
+    return;
+  }
+
+  incoming.sessionId = opened.session_id;
+  incoming.status = "receiving";
+  try {
+    sendFileControl(state, { type: "file-accept", id: incoming.id });
+  } catch (error) {
+    await failIncoming(state, incoming, error.message, "failed", false);
+    return;
+  }
+  emitFileEvent(state, "receive", "receiving", incoming);
+}
+
+function handleFileAccept(state, msg) {
+  const outgoing = state.outgoing;
+  if (!outgoing || outgoing.id !== msg.id || outgoing.accepted || outgoing.settled) {
+    return;
+  }
+  outgoing.accepted = true;
+  if (outgoing.acceptTimer) {
+    clearTimeout(outgoing.acceptTimer);
+    outgoing.acceptTimer = null;
+  }
+  emitFileEvent(state, "send", "sending", outgoing);
+  if (outgoing.resolveAccepted) {
+    const resolve = outgoing.resolveAccepted;
+    outgoing.resolveAccepted = null;
+    outgoing.rejectAccepted = null;
+    resolve();
+  }
+}
+
+function handleFileReject(state, msg) {
+  const outgoing = state.outgoing;
+  if (!outgoing || outgoing.id !== msg.id) return;
+  const cancelled = msg.reason === "cancelled";
+  const message = cancelled
+    ? "File transfer was cancelled by the other side."
+    : msg.reason === "busy"
+      ? "The other side is already receiving another file."
+      : "File transfer was rejected by the other side.";
+  failOutgoing(state, outgoing, message, cancelled ? "cancelled" : "failed");
+}
+
+function handleFileDone(state, msg) {
+  const outgoing = state.outgoing;
+  if (!outgoing || outgoing.id !== msg.id || !outgoing.ending || outgoing.settled) return;
+  completeOutgoing(state, outgoing);
+}
+
+function handleFileError(state, msg) {
+  const outgoing = state.outgoing;
+  if (!outgoing || outgoing.id !== msg.id) return;
+  const message = typeof msg.message === "string" && msg.message.length > 0
+    ? msg.message.slice(0, 300)
+    : "The other side could not save the file.";
+  failOutgoing(state, outgoing, message, "failed");
+}
+
+async function handleFileCancel(state, msg) {
+  if (state.outgoing && state.outgoing.id === msg.id) {
+    failOutgoing(
+      state,
+      state.outgoing,
+      "File transfer was cancelled by the other side.",
+      "cancelled",
+    );
+  }
+  if (state.incoming && state.incoming.id === msg.id) {
+    await failIncoming(
+      state,
+      state.incoming,
+      "File transfer was cancelled by the other side.",
+      "cancelled",
+      false,
+    );
+  }
+}
+
+function handleIncomingChunk(state, data) {
+  const incoming = state.incoming;
+  if (!incoming || incoming.status !== "receiving" || incoming.ending || incoming.settled) {
+    window.logger.warnMessage(`[RTC Host]: Ignored an unexpected file chunk on connection ID ${state.conv_id}.`);
+    return;
+  }
+  if (!(data instanceof ArrayBuffer)) {
+    void failIncoming(state, incoming, "Unsupported file chunk format.", "failed", true);
+    return;
+  }
+  const len = data.byteLength;
+  if (len === 0 || len > FILE_CHUNK_SIZE) {
+    void failIncoming(state, incoming, "Invalid file chunk size.", "failed", true);
+    return;
+  }
+  if (incoming.received + len > incoming.size) {
+    void failIncoming(state, incoming, "Received file exceeds the declared size.", "failed", true);
+    return;
+  }
+  incoming.received += len;
+  incoming.writeChain = incoming.writeChain
+    .then(async () => {
+      if (incoming.aborted || incoming.settled) return;
+      await window.incomingFiles.write(incoming.sessionId, data);
+      if (incoming.aborted || incoming.settled) return;
+      incoming.written += len;
+      emitFileEvent(state, "receive", "receiving", incoming);
+    })
+    .catch((error) => {
+      return failIncoming(
+        state,
+        incoming,
+        error?.message ?? "Failed to write the received file.",
+        "failed",
+        true,
+      );
+    });
+}
+
+async function handleFileEnd(state, msg) {
+  const incoming = state.incoming;
+  if (!incoming || incoming.id !== msg.id || incoming.status !== "receiving" || incoming.settled) {
+    return;
+  }
+  incoming.ending = true;
+  await incoming.writeChain;
+  if (incoming.aborted || incoming.settled) return;
+  if (incoming.received !== incoming.size || incoming.written !== incoming.size) {
+    await failIncoming(
+      state,
+      incoming,
+      `Received file is incomplete (${incoming.written}/${incoming.size} bytes).`,
+      "failed",
+      true,
+    );
+    return;
+  }
+  try {
+    const result = await window.incomingFiles.finish(incoming.sessionId);
+    if (incoming.aborted || incoming.settled) return;
+    incoming.settled = true;
+    clearIncoming(state, incoming);
+    emitFileEvent(state, "receive", "completed", incoming, {
+      path: result.path,
+      transferred: result.size,
+    });
+    try {
+      sendFileControl(state, { type: "file-done", id: incoming.id });
+    } catch (error) {
+      window.logger.warnMessage(`[RTC Host]: Unable to acknowledge a saved file (${error.message}).`);
+    }
+  } catch (error) {
+    await failIncoming(
+      state,
+      incoming,
+      error?.message ?? "Failed to save the received file.",
+      "failed",
+      true,
+    );
+  }
+}
+
+function handleFileChannelMessage(state, data) {
+  if (typeof data === "string") {
+    let msg;
+    try {
+      msg = JSON.parse(data);
+    } catch {
+      window.logger.warnMessage(`[RTC Host]: Ignored a malformed file control message on connection ID ${state.conv_id}.`);
+      return;
+    }
+    if (
+      msg === null ||
+      typeof msg !== "object" ||
+      Array.isArray(msg) ||
+      typeof msg.type !== "string" ||
+      !isValidTransferId(msg.id)
+    ) {
+      window.logger.warnMessage(`[RTC Host]: Ignored an invalid file control message on connection ID ${state.conv_id}.`);
+      return;
+    }
+    switch (msg.type) {
+      case "file-start":
+        void handleFileStart(state, msg).catch((error) => {
+          window.logger.errorMessage(`[RTC Host]: File receive setup failed (${error?.message ?? error}).`);
+        });
+        break;
+      case "file-accept":
+        handleFileAccept(state, msg);
+        break;
+      case "file-reject":
+        handleFileReject(state, msg);
+        break;
+      case "file-end":
+        void handleFileEnd(state, msg).catch((error) => {
+          window.logger.errorMessage(`[RTC Host]: File finalize failed (${error?.message ?? error}).`);
+        });
+        break;
+      case "file-done":
+        handleFileDone(state, msg);
+        break;
+      case "file-error":
+        handleFileError(state, msg);
+        break;
+      case "file-cancel":
+        void handleFileCancel(state, msg).catch((error) => {
+          window.logger.warnMessage(`[RTC Host]: File cancel handling failed (${error?.message ?? error}).`);
+        });
+        break;
+      default:
+        window.logger.warnMessage(`[RTC Host]: Ignored unknown file control message type "${msg.type.slice(0, 40)}".`);
+    }
+    return;
+  }
+  handleIncomingChunk(state, data);
 }
 
 function setupNewDataChannel(channel, conv_id) {
@@ -112,9 +651,217 @@ function assignChannelSetup(channel_name) {
     return setupNewBootstrapChannel;
   } else if (channel_name.includes("chat")) {
     return setupNewChatChannel;
+  } else if (channel_name.includes("file")) {
+    return setupNewFileChannel;
   } else {
     return setupNewDataChannel;
   }
+}
+
+async function sendChatMessage(conv_id, text) {
+  assertSafeConvId(conv_id);
+  if (typeof text !== "string" || text.trim().length === 0) {
+    throw new Error("Chat message must not be empty.");
+  }
+  const byteLength = new TextEncoder().encode(text).byteLength;
+  if (byteLength > MAX_CHAT_MESSAGE_BYTES) {
+    throw new Error("Chat message is too long.");
+  }
+  const channel = await waitForOpenChannel(conv_id, "chat");
+  if (channel.readyState !== "open") {
+    throw new Error("Chat data channel is not open.");
+  }
+  channel.send(text);
+  window.logger.logMessage(`[RTC Host]: Sent chat message on connection ID ${conv_id} (${byteLength} bytes).`);
+  return { sent_at: Date.now() };
+}
+
+async function waitForOpenFileState(conv_id, timeoutMs = CHANNEL_OPEN_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = fileChannelStates.get(conv_id);
+    if (state && !state.closed && state.channel.readyState === "open") {
+      return state;
+    }
+    if (!conv_table[conv_id]) {
+      throw new Error(`Conversation ${conv_id} is no longer available.`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for the file data channel.");
+    }
+    await sleep(25);
+  }
+}
+
+async function beginFileSend(conv_id, meta) {
+  assertSafeConvId(conv_id);
+  const safeMeta = validateFileMeta(meta);
+  const state = await waitForOpenFileState(conv_id);
+  if (state.outgoing) {
+    throw new Error("A file transfer is already in progress in this direction.");
+  }
+
+  const transferId = crypto.randomUUID();
+  const outgoing = {
+    id: transferId,
+    name: safeMeta.name,
+    size: safeMeta.size,
+    sent: 0,
+    accepted: false,
+    ending: false,
+    settled: false,
+    state,
+    acceptTimer: null,
+    finishTimer: null,
+    resolveAccepted: null,
+    rejectAccepted: null,
+    resolveFinish: null,
+    rejectFinish: null,
+  };
+  outgoing.acceptedPromise = new Promise((resolve, reject) => {
+    outgoing.resolveAccepted = resolve;
+    outgoing.rejectAccepted = reject;
+  });
+  outgoing.acceptTimer = setTimeout(() => {
+    if (state.outgoing === outgoing && !outgoing.accepted && !outgoing.settled) {
+      try {
+        sendFileControl(state, { type: "file-cancel", id: transferId });
+      } catch (error) {
+        window.logger.warnMessage(`[RTC Host]: Unable to cancel a timed-out file offer (${error.message}).`);
+      }
+      failOutgoing(state, outgoing, "Timed out waiting for the other side to accept the file.", "failed");
+    }
+  }, FILE_ACCEPT_TIMEOUT_MS);
+
+  state.outgoing = outgoing;
+  activeOutgoingTransfers.set(transferId, outgoing);
+  try {
+    sendFileControl(state, {
+      type: "file-start",
+      id: outgoing.id,
+      name: outgoing.name,
+      size: outgoing.size,
+    });
+  } catch (error) {
+    failOutgoing(state, outgoing, error.message, "failed");
+  }
+  if (!outgoing.settled) {
+    emitFileEvent(state, "send", "waiting", outgoing);
+  }
+  await outgoing.acceptedPromise;
+  return { transfer_id: transferId };
+}
+
+async function sendFileChunk(transfer_id, chunk) {
+  if (!isValidTransferId(transfer_id)) {
+    throw new Error("Invalid file transfer id.");
+  }
+  const outgoing = activeOutgoingTransfers.get(transfer_id);
+  if (!outgoing) {
+    throw new Error("File transfer is not active.");
+  }
+  const state = outgoing.state;
+  if (outgoing.settled || state.closed) {
+    throw new Error("File transfer is no longer active.");
+  }
+  if (!outgoing.accepted) {
+    throw new Error("The other side has not accepted the file yet.");
+  }
+
+  let bytes;
+  if (chunk instanceof ArrayBuffer) {
+    bytes = new Uint8Array(chunk);
+  } else if (ArrayBuffer.isView(chunk)) {
+    bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  } else {
+    throw new Error("File chunk must be binary data.");
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > FILE_CHUNK_SIZE) {
+    throw new Error("File chunk size is invalid.");
+  }
+  if (outgoing.sent + bytes.byteLength > outgoing.size) {
+    throw new Error("File chunk exceeds the declared file size.");
+  }
+
+  const deadline = Date.now() + FILE_FINISH_TIMEOUT_MS;
+  while (state.channel.readyState === "open" && state.channel.bufferedAmount > FILE_BUFFER_HIGH_WATER) {
+    if (outgoing.settled || state.outgoing !== outgoing) {
+      throw new Error("File transfer is no longer active.");
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for the file data channel to drain.");
+    }
+    await sleep(20);
+  }
+  if (outgoing.settled || state.outgoing !== outgoing || state.channel.readyState !== "open") {
+    throw new Error("File transfer is no longer active.");
+  }
+
+  // Copy the view into an owned ArrayBuffer before handing it to the data channel.
+  const payload = bytes.slice().buffer;
+  state.channel.send(payload);
+  outgoing.sent += bytes.byteLength;
+  emitFileEvent(state, "send", "sending", outgoing);
+  return { transferred: outgoing.sent, total: outgoing.size };
+}
+
+async function endFileSend(transfer_id) {
+  if (!isValidTransferId(transfer_id)) {
+    throw new Error("Invalid file transfer id.");
+  }
+  const outgoing = activeOutgoingTransfers.get(transfer_id);
+  if (!outgoing) {
+    throw new Error("File transfer is not active.");
+  }
+  const state = outgoing.state;
+  if (outgoing.settled || !outgoing.accepted) {
+    throw new Error("File transfer is no longer active.");
+  }
+  if (outgoing.sent !== outgoing.size) {
+    throw new Error(`File transfer is incomplete (${outgoing.sent}/${outgoing.size} bytes).`);
+  }
+  if (outgoing.ending) {
+    throw new Error("File transfer is already finishing.");
+  }
+
+  outgoing.ending = true;
+  outgoing.finishPromise = new Promise((resolve, reject) => {
+    outgoing.resolveFinish = resolve;
+    outgoing.rejectFinish = reject;
+  });
+  outgoing.finishTimer = setTimeout(() => {
+    if (state.outgoing === outgoing && outgoing.ending && !outgoing.settled) {
+      failOutgoing(state, outgoing, "Timed out waiting for the other side to save the file.", "failed");
+    }
+  }, FILE_FINISH_TIMEOUT_MS);
+
+  try {
+    sendFileControl(state, { type: "file-end", id: transfer_id });
+  } catch (error) {
+    failOutgoing(state, outgoing, error.message, "failed");
+  }
+  await outgoing.finishPromise;
+  return { transferred: outgoing.sent, total: outgoing.size };
+}
+
+function cancelFileSend(transfer_id) {
+  if (!isValidTransferId(transfer_id)) {
+    throw new Error("Invalid file transfer id.");
+  }
+  const outgoing = activeOutgoingTransfers.get(transfer_id);
+  if (!outgoing) {
+    return { cancelled: false };
+  }
+  const state = outgoing.state;
+  try {
+    if (state.channel.readyState === "open") {
+      sendFileControl(state, { type: "file-cancel", id: transfer_id });
+    }
+  } catch (error) {
+    window.logger.warnMessage(`[RTC Host]: Unable to notify peer about file cancellation (${error.message}).`);
+  }
+  failOutgoing(state, outgoing, "File transfer cancelled.", "cancelled");
+  return { cancelled: true };
 }
 
 /**
@@ -233,11 +980,18 @@ async function genEstacFile(conv_id, conn_names = ["bootstrap"], isoffer) {
 
 async function requestNewConn(conv_id, channel_type) {
   window.logger.logMessage(`[RTC Host]: Requesting new connection of type "${channel_type}" for conversation ID ${conv_id}...`);
+  let conn_name = "";
   try {
-    let conn_name = "";
+    assertSafeConvId(conv_id);
+    if (!conv_table[conv_id]) {
+      throw new Error(`Conversation ${conv_id} not found.`);
+    }
     switch (channel_type) {
       case "chat":
         conn_name = `chat_${Date.now()}`;
+        break;
+      case "file":
+        conn_name = `file_${Date.now()}`;
         break;
       case "data":
         conn_name = `data_${Date.now()}`;
@@ -245,22 +999,26 @@ async function requestNewConn(conv_id, channel_type) {
       default:
         throw new Error(`Unknown channel type: ${channel_type}`);
     }
-    if (conv_table[conv_id].connections["bootstrap"].rtcpc.connectionState !== "connected") {
-      window.logger.errorMessage(`[RTC Host]: Cannot request new connections, bootstrap connection not established for conversation ID ${conv_id}.`);
-      throw new Error(`Bootstrap connection not established for conversation ID ${conv_id}.`);
-    }
+    const bootstrapChannel = await waitForOpenChannel(conv_id, "bootstrap");
     await genOfferSdpAndIce(conv_id, conn_name, [channel_type]); // writes directly into conv_table
     let serializable_conv = serializeConnInfo(conv_id, [conn_name], true);
+    if (Object.keys(serializable_conv.connections).length === 0) {
+      throw new Error(`Unable to serialize the new ${channel_type} connection.`);
+    }
     const binary_estac = await window.estac.encode(serializable_conv);
-    conv_table[conv_id].connections["bootstrap"].channels["bootstrap"].send(binary_estac);
+    bootstrapChannel.send(binary_estac);
     window.logger.logMessage(`[RTC Host]: Requested new connection "${conn_name}" of type "${channel_type}" for conversation ID ${conv_id}.`);
   } catch (error) {
     window.logger.errorMessage(`[RTC Host]: Error requesting new connections (${error}).`);
-    if (conv_id in conv_table) {
-      delete conv_table[conv_id];
+    if (conv_table[conv_id]?.connections?.[conn_name]) {
+      try {
+        conv_table[conv_id].connections[conn_name].rtcpc?.close();
+      } catch (closeError) {
+        window.logger.warnMessage(`[RTC Host]: Unable to close incomplete connection (${closeError.message}).`);
+      }
+      delete conv_table[conv_id].connections[conn_name];
     }
     throw new Error(error);
-
   }
 }
 
@@ -434,6 +1192,9 @@ async function gatherIces(timeout, rtcpc, candidates) {
   */
 async function loadSdpAndIces(conv_info) {
   window.logger.logMessage(`[RTC Host]: Loading remote SDP and ICE candidates for connection ID ${conv_info.conv_id}...`);
+  if (!conv_table[conv_info.conv_id]) {
+    throw new Error(`Conversation ${conv_info.conv_id} not found.`);
+  }
   for (const conn_name in conv_info.connections) {
     window.logger.logMessage(`[RTC Host]: Loading SDP and ICE for connection name ${conn_name}...`);
     if (!(conn_name in conv_table[conv_info.conv_id].connections)) {
@@ -443,38 +1204,24 @@ async function loadSdpAndIces(conv_info) {
     let rtcpc = conv_table[conv_info.conv_id].connections[conn_name].rtcpc;
     try {
       await rtcpc.setRemoteDescription(new RTCSessionDescription({ type: "answer", sdp: conn_info.sdp }));
-
-      await new Promise((resolve, reject) => {
-        let done = false;
-        const timeout = 100;
-        setTimeout(() => {
-          if (!done) {
-            if (rtcpc.connectionState !== "connected") {
-              reject(new Error(`ICE candidate gathering timed out and connection not established for ${conn_name}.`));
-            } else {
-              resolve();
-            }
-          }
-        }, timeout);
-
-        (async () => {
-          try {
-            for (const ice of conn_info.ices) {
-              await rtcpc.addIceCandidate(new RTCIceCandidate(ice));
-            }
-            done = true;
-            resolve();
-          } catch (err) {
-            done = true;
-            reject(err);
-          }
-        })();
-      });
-      window.logger.logMessage(`[RTC Host]: Remote SDP and ICE candidates loaded for connection ID ${conv_info.conv_id}.`);
+      for (const ice of conn_info.ices) {
+        await rtcpc.addIceCandidate(new RTCIceCandidate(ice));
+      }
+      await waitForRtcConnection(rtcpc, CONNECTION_TIMEOUT_MS);
+      window.logger.logMessage(`[RTC Host]: Remote SDP and ICE candidates loaded and connected for connection ID ${conv_info.conv_id}, connection "${conn_name}".`);
     } catch (error) {
       window.logger.errorMessage(`[RTC Host]: Error loading remote SDP and ICE candidates for connection name ${conn_name} (${error}).`);
       if (conv_info.conv_id in conv_table) {
-        delete conv_table[conv_info.conv_id];
+        if (conn_name === "bootstrap") {
+          delete conv_table[conv_info.conv_id];
+        } else if (conv_table[conv_info.conv_id].connections[conn_name]) {
+          try {
+            rtcpc.close();
+          } catch (closeError) {
+            window.logger.warnMessage(`[RTC Host]: Unable to close failed connection (${closeError.message}).`);
+          }
+          delete conv_table[conv_info.conv_id].connections[conn_name];
+        }
       }
       throw new Error(error);
     }
@@ -496,4 +1243,24 @@ window.rtchost.onLoadSdpAndIcesRequest(async (conv_info) => {
 
 window.rtchost.onNewConnRequest(async (conv_id, channel_type) => {
   return await requestNewConn(conv_id, channel_type);
+});
+
+window.rtchost.onSendChatRequest(async (conv_id, text) => {
+  return await sendChatMessage(conv_id, text);
+});
+
+window.rtchost.onFileSendBeginRequest(async (conv_id, meta) => {
+  return await beginFileSend(conv_id, meta);
+});
+
+window.rtchost.onFileSendChunkRequest(async (transfer_id, chunk) => {
+  return await sendFileChunk(transfer_id, chunk);
+});
+
+window.rtchost.onFileSendEndRequest(async (transfer_id) => {
+  return await endFileSend(transfer_id);
+});
+
+window.rtchost.onFileSendCancelRequest(async (transfer_id) => {
+  return cancelFileSend(transfer_id);
 });
