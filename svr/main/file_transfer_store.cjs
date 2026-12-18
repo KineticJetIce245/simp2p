@@ -98,6 +98,21 @@ function createIncomingFileStore({
   }
 
   const sessions = new Map();
+  let dialogQueue = Promise.resolve();
+
+  function showSaveDialog(options) {
+    const run = dialogQueue.then(async () => {
+      const parentWindow = getParentWindow();
+      return parentWindow
+        ? await dialog.showSaveDialog(parentWindow, options)
+        : await dialog.showSaveDialog(options);
+    });
+    dialogQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   async function openIncoming(meta) {
     const { name, size } = assertIncomingMetadata(meta);
@@ -108,10 +123,8 @@ function createIncomingFileStore({
       defaultPath,
       buttonLabel: "Save",
     };
-    const parentWindow = getParentWindow();
-    const result = parentWindow
-      ? await dialog.showSaveDialog(parentWindow, options)
-      : await dialog.showSaveDialog(options);
+    // Native save dialogs cannot safely overlap; parallel invitations queue here.
+    const result = await showSaveDialog(options);
 
     if (!result || result.canceled || typeof result.filePath !== "string" || result.filePath.length === 0) {
       return { accepted: false, reason: "cancelled" };

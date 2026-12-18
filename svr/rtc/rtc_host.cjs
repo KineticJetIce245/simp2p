@@ -55,9 +55,10 @@ const FILE_FINISH_TIMEOUT_MS = 5 * 60 * 1000;
 const ICE_GATHER_TIMEOUT_MS = 1500;
 const TRANSFER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const fileChannelStates = new Map(); // conv_id -> active file channel state
+const fileChannelLanes = new Map(); // conv_id -> active file channel lane states
 const activeOutgoingTransfers = new Map(); // transfer_id -> outgoing transfer record
 const activeIncomingTransfers = new Map(); // transfer_id -> incoming transfer/invitation record
+let conn_seq = 0;
 
 function emitEvent(payload) {
   try {
@@ -271,7 +272,13 @@ function setupNewFileChannel(channel, conv_id) {
   channel.binaryType = "arraybuffer";
   channel.bufferedAmountLowThreshold = FILE_BUFFER_LOW_WATER;
   const state = { conv_id, channel, outgoing: null, incoming: null, closed: false };
-  fileChannelStates.set(conv_id, state);
+  let lanes = fileChannelLanes.get(conv_id);
+  if (!lanes) {
+    lanes = [];
+    fileChannelLanes.set(conv_id, lanes);
+  }
+  lanes.push(state);
+  window.logger.logMessage(`[RTC Host]: File lane ${lanes.length - 1} registered for conversation ${conv_id}.`);
   channel.onopen = () => {
     window.logger.logMessage(`[RTC Host]: RTC File Channel opened for connection ID ${conv_id}.`);
   };
@@ -281,8 +288,11 @@ function setupNewFileChannel(channel, conv_id) {
   channel.onclose = () => {
     window.logger.logMessage(`[RTC Host]: RTC File Channel closed for connection ID ${conv_id}.`);
     state.closed = true;
-    if (fileChannelStates.get(conv_id) === state) {
-      fileChannelStates.delete(conv_id);
+    const currentLanes = fileChannelLanes.get(conv_id);
+    if (currentLanes) {
+      const index = currentLanes.indexOf(state);
+      if (index !== -1) currentLanes.splice(index, 1);
+      if (currentLanes.length === 0) fileChannelLanes.delete(conv_id);
     }
     if (state.outgoing) {
       failOutgoing(state, state.outgoing, "File data channel closed.", "failed");
@@ -738,18 +748,21 @@ async function sendChatMessage(conv_id, text) {
   return { sent_at: Date.now() };
 }
 
-async function waitForOpenFileState(conv_id, timeoutMs = CHANNEL_OPEN_TIMEOUT_MS) {
+async function waitForFreeFileState(conv_id, timeoutMs = CHANNEL_OPEN_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const state = fileChannelStates.get(conv_id);
-    if (state && !state.closed && state.channel.readyState === "open") {
-      return state;
+    const lanes = fileChannelLanes.get(conv_id);
+    if (lanes) {
+      const state = lanes.find(
+        (lane) => !lane.closed && lane.channel.readyState === "open" && !lane.outgoing,
+      );
+      if (state) return state;
     }
     if (!conv_table[conv_id]) {
       throw new Error(`Conversation ${conv_id} is no longer available.`);
     }
     if (Date.now() >= deadline) {
-      throw new Error("Timed out waiting for the file data channel.");
+      throw new Error("Timed out waiting for a free file data channel.");
     }
     await sleep(25);
   }
@@ -758,10 +771,7 @@ async function waitForOpenFileState(conv_id, timeoutMs = CHANNEL_OPEN_TIMEOUT_MS
 async function beginFileSend(conv_id, meta) {
   assertSafeConvId(conv_id);
   const safeMeta = validateFileMeta(meta);
-  const state = await waitForOpenFileState(conv_id);
-  if (state.outgoing) {
-    throw new Error("A file transfer is already in progress in this direction.");
-  }
+  const state = await waitForFreeFileState(conv_id);
 
   const transferId = crypto.randomUUID();
   const outgoing = {
@@ -945,8 +955,14 @@ function cancelFileSend(transfer_id) {
  * @returns {Promise<{conv_id: number, estac_path: string}>} - Conversation details.
  * @throws Will throw an error if offer or ICE generation fails.
  */
-async function bstrapConv() {
-  let conv_id = Date.now();
+async function bstrapConv(reuse_conv_id) {
+  const isReconnect = reuse_conv_id !== undefined && reuse_conv_id !== null;
+  if (isReconnect) assertSafeConvId(reuse_conv_id);
+  let conv_id = isReconnect ? reuse_conv_id : Date.now();
+  if (isReconnect) {
+    await teardownConversationRuntime(conv_id, "Conversation is reconnecting.");
+    window.logger.logMessage(`[RTC Host]: Preparing reconnect handshake for conversation ID ${conv_id}.`);
+  }
   console.log(`[RTC Host]: Bootstrapping new RTC connection with ID ${conv_id}...`);
   try {
     window.logger.logMessage(`[RTC Host]: Bootstrapping new RTC connection with ID ${conv_id}...`);
@@ -981,6 +997,7 @@ async function answerBstrapConv(estac) {
   let conv_id = estac.conv_id;
   window.logger.logMessage(`[RTC Host]: Answering bootstrap connection for ID ${conv_id}...`);
   try {
+    await teardownConversationRuntime(conv_id, "Conversation is reconnecting.");
     conv_table[conv_id] = { name: "", connections: {} };
     await genAnswerSdpAndIce(estac);
     window.logger.logMessage(`[RTC Host]: Answer ESTAC generation successful for connection ID ${conv_id}.`);
@@ -1060,13 +1077,13 @@ async function requestNewConn(conv_id, channel_type) {
     }
     switch (channel_type) {
       case "chat":
-        conn_name = `chat_${Date.now()}`;
+        conn_name = `chat_${Date.now()}_${++conn_seq}`;
         break;
       case "file":
-        conn_name = `file_${Date.now()}`;
+        conn_name = `file_${Date.now()}_${++conn_seq}`;
         break;
       case "data":
-        conn_name = `data_${Date.now()}`;
+        conn_name = `data_${Date.now()}_${++conn_seq}`;
         break;
       default:
         throw new Error(`Unknown channel type: ${channel_type}`);
@@ -1311,23 +1328,22 @@ async function loadSdpAndIces(conv_info) {
   window.logger.logMessage(`[RTC Host]: All remote SDP and ICE candidates loaded for connection ID ${conv_info.conv_id}.`);
 }
 
-async function closeConversation(conv_id) {
-  assertSafeConvId(conv_id);
-  const fileState = fileChannelStates.get(conv_id);
-  if (fileState) {
-    if (fileState.outgoing) {
-      failOutgoing(fileState, fileState.outgoing, "Conversation closed.", "cancelled");
+async function teardownConversationRuntime(conv_id, reason) {
+  const fileLanes = fileChannelLanes.get(conv_id);
+  if (fileLanes) {
+    for (const fileState of [...fileLanes]) {
+      if (fileState.outgoing) {
+        failOutgoing(fileState, fileState.outgoing, reason, "cancelled");
+      }
+      if (fileState.incoming) {
+        await failIncoming(fileState, fileState.incoming, reason, "cancelled", false);
+      }
     }
-    if (fileState.incoming) {
-      await failIncoming(fileState, fileState.incoming, "Conversation closed.", "cancelled", false);
-    }
-    fileChannelStates.delete(conv_id);
+    fileChannelLanes.delete(conv_id);
   }
 
   const conv = conv_table[conv_id];
-  if (!conv) {
-    return { closed: false };
-  }
+  if (!conv) return false;
   for (const conn of Object.values(conv.connections || {})) {
     for (const channel of Object.values(conn.channels || {})) {
       try {
@@ -1346,12 +1362,19 @@ async function closeConversation(conv_id) {
     }
   }
   delete conv_table[conv_id];
+  return true;
+}
+
+async function closeConversation(conv_id) {
+  assertSafeConvId(conv_id);
+  const closed = await teardownConversationRuntime(conv_id, "Conversation closed.");
+  if (!closed) return { closed: false };
   window.logger.logMessage(`[RTC Host]: Closed conversation ${conv_id}.`);
   return { closed: true };
 }
 
-window.rtchost.onBstrapConvRequest(async () => {
-  return await bstrapConv();
+window.rtchost.onBstrapConvRequest(async (conv_id) => {
+  return await bstrapConv(conv_id);
 });
 
 window.rtchost.onBstrapConvAnswerRequest(async (estac) => {

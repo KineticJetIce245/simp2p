@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog } = require("electron");
 const { logToFile } = require("./svr/main/logger.cjs");
 const { createEstacFile, clearEstacFiles, receiveEstacBuffer, receiveEstacUrl, encodeData, decodeData } = require("./svr/main/estac_file_ops.cjs");
 const { createIncomingFileStore, MAX_FILE_CHUNK_SIZE, MAX_FILE_SIZE } = require("./svr/main/file_transfer_store.cjs");
+const { createConversationStore } = require("./svr/main/conversation_store.cjs");
 const { createHash, randomUUID } = require("crypto");
 const path = require("path");
 
@@ -18,6 +19,7 @@ const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
 
 let rtc_host = null;
 let mainWindow = null;
+let conversationStore = null;
 const sendFileHashes = new Map(); // transfer_id -> incremental SHA-256 while chunks pass through
 
 const incomingFiles = createIncomingFileStore({
@@ -131,20 +133,28 @@ function createMainWindow() {
 
   win.removeMenu();
 
+  const webContents = win.webContents;
   win.on("closed", () => {
-    trustedWebContents.delete(win.webContents);
+    trustedWebContents.delete(webContents);
     sendFileHashes.clear();
     if (mainWindow === win) {
       mainWindow = null;
     }
     if (process.platform !== "darwin") {
       clearEstacFiles();
-      incomingFiles.abortAllIncoming().finally(() => app.quit());
+      Promise.allSettled([
+        incomingFiles.abortAllIncoming(),
+        conversationStore ? conversationStore.flush() : Promise.resolve(),
+      ]).finally(() => app.quit());
     }
   });
 }
 
 app.whenReady().then(() => {
+  conversationStore = createConversationStore({
+    filePath: path.join(app.getPath("userData"), "conversations.json"),
+    onLog: (message) => logToFile(`[Main]: ${message}`, "Warn"),
+  });
 
   createMainWindow();
 
@@ -267,9 +277,10 @@ function proxyToRtcHost(requestChannel, ...args) {
   return proxyToRtcHostWithTimeout(RTC_HOST_REPLY_TIMEOUT_MS, requestChannel, ...args);
 }
 
-ipcMain.handle("rtchost-bstrap-conv", async (event) => {
+ipcMain.handle("rtchost-bstrap-conv", async (event, conv_id) => {
   assertTrustedSender(event);
-  return proxyToRtcHost("rtchost-on-bstrap-conv-request");
+  if (conv_id !== undefined) assertSafeConvId(conv_id);
+  return proxyToRtcHost("rtchost-on-bstrap-conv-request", conv_id);
 });
 
 ipcMain.handle("rtchost-bstrap-conv-answer", async (event, conv_info) => {
@@ -371,6 +382,21 @@ ipcMain.handle("rtchost-close-conversation", async (event, conv_id) => {
   assertTrustedSender(event);
   assertSafeConvId(conv_id);
   return proxyToRtcHost("rtchost-on-close-conversation-request", conv_id);
+});
+
+ipcMain.handle("conversations-load", async (event) => {
+  assertTrustedSender(event);
+  if (!conversationStore) return [];
+  return await conversationStore.load();
+});
+
+ipcMain.handle("conversations-save", async (event, conversations) => {
+  assertTrustedSender(event);
+  if (!conversationStore) {
+    throw new Error("Conversation store is not ready.");
+  }
+  conversationStore.scheduleSave(conversations);
+  return { scheduled: true };
 });
 
 const ALLOWED_RTC_EVENTS = new Set([

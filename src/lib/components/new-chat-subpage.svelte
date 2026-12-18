@@ -13,6 +13,9 @@
 
   export let ready = () => {};
   export let onConversation = () => {};
+  export let reconnectConvId = null;
+  export let initialTitle = "";
+  const FILE_LANE_COUNT = 2;
 
   // Single source of truth for the ESTAC handshake UI.
   // OFFER_READY / ANSWER_READY represent the same "file is ready to drag" step
@@ -33,7 +36,7 @@
   let dropInvalidFallback = Phase.IDLE;
   let dropRecoveryTimer = null;
   let isDragOver = false;
-  let title = "";
+  let title = typeof initialTitle === "string" ? initialTitle : "";
   let conversation_id = null;
   let estac_path = "";
   let isValidConversation = false;
@@ -194,7 +197,10 @@
     phase = Phase.GENERATING_OFFER; // also guards against re-entry
     window.logger.logMessage("[New Chat Subpage]: Generating SDP...");
     try {
-      const result = await window.rtchost.bstrapConv();
+      const result =
+        reconnectConvId !== null
+          ? await window.rtchost.bstrapConv(reconnectConvId)
+          : await window.rtchost.bstrapConv();
       window.logger.logMessage(
         `[New Chat Subpage]: SDP generated successfully at: ${result.estac_path}.`,
       );
@@ -279,7 +285,9 @@
     // At here, the connection should be established
     try {
       await window.rtchost.newConnection(conversation_id, "chat");
-      await window.rtchost.newConnection(conversation_id, "file");
+      for (let lane = 0; lane < FILE_LANE_COUNT; lane += 1) {
+        await window.rtchost.newConnection(conversation_id, "file");
+      }
     } catch (error) {
       window.logger.logMessage(
         `[New Chat Subpage]: Error establishing new connection: ${error.message}`,
@@ -396,6 +404,7 @@
       id="title-input"
       placeholder="Title of the converstation goes to here..."
       bind:value={title}
+      readonly={reconnectConvId !== null}
     />
   </div>
   <p class="title">Generate Estac</p>

@@ -58,7 +58,7 @@ contextBridge.exposeInMainWorld("rtchost", {
   emitEvent: (payload) => ipcRenderer.send("rtchost-event", payload),
 
   // Main window side: UI calls.
-  bstrapConv: () => ipcRenderer.invoke("rtchost-bstrap-conv"),
+  bstrapConv: (conv_id) => ipcRenderer.invoke("rtchost-bstrap-conv", conv_id),
   bstrapConvAnswer: (conv_info) =>
     ipcRenderer.invoke("rtchost-bstrap-conv-answer", conv_info),
   loadSdpAndIces: (conn_info) =>
@@ -97,6 +97,11 @@ contextBridge.exposeInMainWorld("incomingFiles", {
   finish: (session_id, sha256) =>
     ipcRenderer.invoke("file-incoming-finish", session_id, sha256),
   abort: (session_id) => ipcRenderer.invoke("file-incoming-abort", session_id),
+});
+
+contextBridge.exposeInMainWorld("conversations", {
+  load: () => ipcRenderer.invoke("conversations-load"),
+  save: (conversations) => ipcRenderer.invoke("conversations-save", conversations),
 });
 
 contextBridge.exposeInMainWorld("estac", {

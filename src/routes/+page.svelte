@@ -13,6 +13,7 @@
     conversation_id: null,
   };
   const FILE_CHUNK_SIZE = 256 * 1024;
+  const PARALLEL_FILE_TRANSFERS = 2;
 
   let clinfo = structuredClone(new_chat_load_info);
 
@@ -27,14 +28,70 @@
   let message_seq = 0;
   const latestTransferEvents = Object.create(null);
   const fileAcceptWaiters = Object.create(null);
-  let activeOutgoingTransferId = null;
-  let activeOutgoingTransferConvId = null;
+  const activeOutgoingTransfers = Object.create(null); // transfer_id -> conv_id
   let conversations = [];
+  let storageLoaded = false;
+  let saveTimer = null;
 
-  $: activeConversation = clinfo.loaded
-    ? conversations.find((conv) => conv.id === clinfo.conversation_id) ?? null
-    : null;
-  $: chatConnected = activeConversation?.state === "connected";
+  $: activeConversation =
+    Number.isSafeInteger(clinfo.conversation_id)
+      ? conversations.find((conv) => conv.id === clinfo.conversation_id) ?? null
+      : null;
+  $: chatConnected = clinfo.loaded && activeConversation?.state === "connected";
+  $: if (storageLoaded) {
+    conversations;
+    scheduleConversationSave();
+  }
+
+  function scheduleConversationSave() {
+    if (!storageLoaded || saveTimer !== null) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveConversationsNow();
+    }, 250);
+  }
+
+  function saveConversationsNow() {
+    if (!storageLoaded || typeof window.conversations?.save !== "function") return;
+    try {
+      const request = window.conversations.save(conversations);
+      if (request && typeof request.catch === "function") {
+        request.catch((error) => {
+          window.logger.warnMessage(`[Main Page]: Unable to save conversations: ${error.message}`);
+        });
+      }
+    } catch (error) {
+      window.logger.warnMessage(`[Main Page]: Unable to save conversations: ${error.message}`);
+    }
+  }
+
+  function flushConversationSave() {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    saveConversationsNow();
+  }
+
+  async function loadSavedConversations() {
+    let saved = [];
+    if (typeof window.conversations?.load === "function") {
+      try {
+        const result = await window.conversations.load();
+        if (Array.isArray(result)) saved = result;
+      } catch (error) {
+        window.logger.warnMessage(`[Main Page]: Unable to load conversations: ${error.message}`);
+      }
+    }
+    if (saved.length > 0) {
+      const existingIds = new Set(conversations.map((conv) => conv.id));
+      conversations = sortConversations([
+        ...conversations,
+        ...saved.filter((conv) => !existingIds.has(conv.id)),
+      ]);
+    }
+    storageLoaded = true;
+  }
 
   function findConversation(convId) {
     return conversations.find((conv) => conv.id === convId) ?? null;
@@ -272,20 +329,28 @@
   }
 
   async function cancelActiveOutgoingTransfer() {
-    const transferId = activeOutgoingTransferId;
-    if (transferId === null) return;
-    activeOutgoingTransferId = null;
-    activeOutgoingTransferConvId = null;
-    try {
-      await window.rtchost.cancelFileSend(transferId);
-    } catch (error) {
-      window.logger.logMessage(`[Main Page]: Unable to cancel file transfer: ${error.message}`);
+    const ids = Object.keys(activeOutgoingTransfers);
+    for (const id of ids) delete activeOutgoingTransfers[id];
+    for (const id of ids) {
+      try {
+        await window.rtchost.cancelFileSend(id);
+      } catch (error) {
+        window.logger.logMessage(`[Main Page]: Unable to cancel file transfer: ${error.message}`);
+      }
     }
   }
 
   async function cancelOutgoingForConversation(convId) {
-    if (activeOutgoingTransferId !== null && activeOutgoingTransferConvId === convId) {
-      await cancelActiveOutgoingTransfer();
+    const ids = Object.keys(activeOutgoingTransfers).filter(
+      (id) => activeOutgoingTransfers[id] === convId,
+    );
+    for (const id of ids) delete activeOutgoingTransfers[id];
+    for (const id of ids) {
+      try {
+        await window.rtchost.cancelFileSend(id);
+      } catch (error) {
+        window.logger.logMessage(`[Main Page]: Unable to cancel file transfer: ${error.message}`);
+      }
     }
   }
 
@@ -320,10 +385,19 @@
     if (typeof window.rtchost.onEvent === "function") {
       rtcEventUnsubscribe = window.rtchost.onEvent(handleRtcEvent);
     }
+    window.addEventListener("beforeunload", flushConversationSave);
+    void loadSavedConversations();
   });
 
   onDestroy(() => {
     void cancelActiveOutgoingTransfer();
+    if (typeof window !== "undefined") {
+      window.removeEventListener("beforeunload", flushConversationSave);
+    }
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     if (typeof rtcEventUnsubscribe === "function") {
       try {
         rtcEventUnsubscribe();
@@ -408,8 +482,7 @@
         size: file.size,
       });
       transferId = started.transfer_id;
-      activeOutgoingTransferId = transferId;
-      activeOutgoingTransferConvId = convId;
+      activeOutgoingTransfers[transferId] = convId;
       await waitForFileAcceptance(transferId);
       let offset = 0;
       while (offset < file.size) {
@@ -431,10 +504,7 @@
         }
       }
     } finally {
-      if (activeOutgoingTransferId === transferId) {
-        activeOutgoingTransferId = null;
-        activeOutgoingTransferConvId = null;
-      }
+      if (transferId !== null) delete activeOutgoingTransfers[transferId];
     }
   }
 
@@ -447,14 +517,21 @@
     if (!Number.isSafeInteger(convId) || !chatConnected) return;
 
     sendingFile = true;
-    try {
-      for (const file of files) {
+    let nextIndex = 0;
+    const worker = async () => {
+      while (nextIndex < files.length) {
+        const file = files[nextIndex];
+        nextIndex += 1;
         const conv = findConversation(convId);
         if (!conv || conv.state !== "connected") {
           break;
         }
         await sendOneFile(convId, file);
       }
+    };
+    try {
+      const workerCount = Math.min(PARALLEL_FILE_TRANSFERS, files.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
     } finally {
       sendingFile = false;
     }
@@ -488,7 +565,7 @@
         ? window.confirm(`Delete conversation "${conv.name}"?`)
         : true;
     if (!confirmed) return;
-    const wasActive = clinfo.loaded && clinfo.conversation_id === convId;
+    const wasActive = clinfo.conversation_id === convId;
     await cancelOutgoingForConversation(convId);
     conversations = conversations.filter((item) => item.id !== convId);
     if (wasActive) {
@@ -506,6 +583,17 @@
     clinfo = structuredClone(new_chat_load_info);
     draftMessage = "";
   }
+
+  function beginReconnect() {
+    const conv = activeConversation;
+    if (!conv || conv.state !== "disconnected") return;
+    draftMessage = "";
+    clinfo = {
+      loaded: false,
+      conversation_name: conv.name,
+      conversation_id: conv.id,
+    };
+  }
 </script>
 
 <main>
@@ -515,7 +603,7 @@
       <div class="conversations">
         {#each conversations as conv (conv.id)}
           <div
-            class="conversation-row {clinfo.loaded && clinfo.conversation_id === conv.id
+            class="conversation-row {clinfo.conversation_id === conv.id
               ? 'active'
               : ''}"
           >
@@ -531,7 +619,7 @@
                 <span class="status-dot status-{conv.state}" aria-hidden="true"></span>
                 <span>{conversationStateLabel(conv.state)}</span>
                 <span>· {formatConversationTime(conv.updatedAt)}</span>
-                {#if conv.unread > 0 && !(clinfo.loaded && clinfo.conversation_id === conv.id)}
+                {#if conv.unread > 0 && clinfo.conversation_id !== conv.id}
                   <span class="unread-badge">{conv.unread > 99 ? "99+" : conv.unread}</span>
                 {/if}
               </span>
@@ -566,7 +654,7 @@
     <div class="main-chat">
       <div class="chat-header">
         {clinfo.conversation_name}
-        {#if clinfo.loaded && activeConversation}
+        {#if activeConversation}
           <span class="header-status">
             · <span class="status-dot status-{activeConversation.state}" aria-hidden="true"></span>
             {conversationStateLabel(activeConversation.state)}
@@ -584,6 +672,12 @@
           onchange={handleFileSelected}
           style="display:none"
         />
+        {#if activeConversation?.state === "disconnected"}
+          <div class="reconnect-bar">
+            <span>Conversation disconnected. History is read-only until both sides reconnect.</span>
+            <button type="button" class="reconnect-button" onclick={beginReconnect}>Reconnect</button>
+          </div>
+        {/if}
         <div class="chat-input">
           <input
             type="text"
@@ -614,11 +708,15 @@
         </div>
       {:else}
         <div class="newsubpage-holder">
-          <NewChatSubpage
-            ready={enterConversation}
-            onConversation={handlePendingConversation}
-            bind:this={chat_subpage}
-          />
+          {#key clinfo.conversation_id ?? "new"}
+            <NewChatSubpage
+              ready={enterConversation}
+              onConversation={handlePendingConversation}
+              reconnectConvId={clinfo.loaded ? null : clinfo.conversation_id}
+              initialTitle={clinfo.conversation_name}
+              bind:this={chat_subpage}
+            />
+          {/key}
         </div>
       {/if}
     </div>
@@ -818,6 +916,23 @@
     padding: 15px 20px;
     display: flex;
     font-size: 16px;
+  }
+
+  .reconnect-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 20px 0;
+    color: var(--clr-primary-a0);
+    font-size: 14px;
+  }
+
+  .reconnect-button {
+    border: none;
+    border-radius: 16px;
+    padding: 7px 16px;
+    cursor: pointer;
   }
 
   .chat-input input {
