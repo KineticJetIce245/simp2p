@@ -2,11 +2,13 @@
   "name": "simp2p",
   "private": true,
   "version": "0.0.1",
+  "description": "Peer-to-peer chat and file transfer over WebRTC",
   "type": "module",
   "main": "main.cjs",
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
+    "package:win": "npm run build && electron-builder --win portable",
     "preview": "vite preview",
     "prepare": "svelte-kit sync || echo ''",
     "lint": "eslint .",
@@ -24,6 +26,7 @@
     "@types/node": "^22",
     "cross-env": "^10.1.0",
     "electron": "^44.1.1",
+    "electron-builder": "26.18.0",
     "electron-reload": "^2.0.0-alpha.1",
     "eslint": "^9.38.0",
     "eslint-plugin-svelte": "^3.12.4",
@@ -33,5 +36,39 @@
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.1.2"
+  },
+  "build": {
+    "appId": "com.simp2p.app",
+    "productName": "simp2p",
+    "asar": true,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "preload.js",
+      "compiled/**/*",
+      "svr/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "svr/assets/icon/dragclick.png",
+        "to": "dragclick.png"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "simp2p-${version}-portable.exe"
+    }
   }
 }

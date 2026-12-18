@@ -16,6 +16,9 @@ if (process.env.VITE_DEV) {
 const RTC_HOST_REPLY_TIMEOUT_MS = 60 * 1000;
 const FILE_IPC_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_CHAT_MESSAGE_BYTES = 64 * 1024;
+const dragIconPath = app.isPackaged
+  ? path.join(process.resourcesPath, "dragclick.png")
+  : path.join(__dirname, "svr", "assets", "icon", "dragclick.png");
 
 let rtc_host = null;
 let mainWindow = null;
@@ -203,7 +206,7 @@ ipcMain.on("estac-drag-start", (event, file_path) => {
   assertTrustedSender(event);
   event.sender.startDrag({
     file: file_path,
-    icon: "./svr/assets/icon/dragclick.png"
+    icon: dragIconPath,
   });
 });
 
